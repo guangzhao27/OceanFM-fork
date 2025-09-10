@@ -1,0 +1,6 @@
+/data/*
+*.ipynb
+__pycache__/
+*.pyc
+*.pkl
+
