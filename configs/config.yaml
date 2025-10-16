@@ -1,0 +1,26 @@
+xarray:
+  var_2d_names: ['tos', 'sos', 'zos', 'uas', 'vas', 'sithick', 'siconc']
+  var_3d_names: ['thetao', 'so', 'uo', 'vo']
+  static_names: ['sea_mask']
+  history: 2
+  horizon: 1
+  step: 1
+  select_levels: null
+  time_dim_candidates: ['time', 'valid_time', 'datetime', 'step']
+  lat_dim_candidates: ['lat', 'latitude', 'y']
+  lon_dim_candidates: ['lon', 'longitude', 'x']
+  level_dim_candidates: ['level', 'lev', 'plev', 'isobaricInhPa']
+  level_num: 33
+  samples_per_epoch: 1000
+
+aurora_model:
+  encoder_depths: [6, 10, 8]
+  encoder_num_heads: [8, 16, 32]
+  decoder_depths: [8, 10, 6]
+  decoder_num_heads: [32, 16, 8]
+  latent_levels: 4
+  patch_size: 4
+  embed_dim: 512
+  num_heads: 16
+  bf_16_mode: false
+  stabilise_time_agg: false

@@ -1,35 +1,354 @@
 import torch
 from torch.utils.data import Dataset, DataLoader
-from .loss import next_step_loss
+from .loss import next_step_loss, next_step_metrics
+import time
+import wandb
+import contextlib
+from typing import Optional, List, Dict
+
+# def train(
+#     loader: DataLoader,
+#     model, 
+#     steps: int = 10_000,
+#     lr: float = 3e-4,
+#     clip_grad: float = 1.0,
+#     device: str = "cuda",
+#     wandb_run = None,
+#     use_bf16: bool = True,  # new flag to enable bfloat16 autocast
+# ):
+#     model.train()
+#     model.to(device)
+
+#     opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.05)
+
+#     # determine whether to use autocast with bfloat16
+#     use_autocast = use_bf16 and device is not None and device.startswith("cuda") and torch.cuda.is_available()
+
+#     for step in range(steps):
+#         total_loss = 0
+#         start_time = time.time()
+#         for batch_in, batch_tgt in loader:
+#             batch_in = batch_in.to(device)   
+#             batch_tgt = batch_tgt.to(device)
+
+#             # use autocast context only when supported (GPU + CUDA)
+#             # autocast_ctx = torch.amp.autocast('cuda', dtype=torch.bfloat16) if use_autocast else contextlib.nullcontext()
+#             with torch.amp.autocast(device_type='cuda', dtype=torch.bfloat16) if use_autocast else contextlib.nullcontext():
+#                 pred = model.forward(batch_in)   # returns next-step Batch
+#                 loss = next_step_loss(pred, batch_tgt)
+
+#             opt.zero_grad(set_to_none=True)
+#             loss.backward()
+#             torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
+#             opt.step()
+#             # print(loss.item())
+#             total_loss += loss.item()
+
+#         # Log average loss for the step
+#         if wandb_run is not None:
+#             try:
+#                 wandb_run.log({"train/loss": total_loss / len(loader)}, step=step)
+#                 wandb_run.log({"train/step_time": time.time() - start_time}, step=step)
+#             except Exception:
+#                 pass
+
+#         if step % 5 == 0:
+#             print(f"step {step} | loss {total_loss / len(loader):.4f}")
+
+#     return model
+
+def validate(
+    loader: DataLoader,
+    model,
+    device: str = "cuda",
+    wandb_run = None,
+    use_bf16: bool = True,
+    step: Optional[int] = None,
+) -> Dict[str, float]:
+    """
+    Validation function - computes loss without gradients.
+    
+    Args:
+        loader: Validation DataLoader
+        model: Model to validate
+        device: Device to run on
+        wandb_run: Optional wandb run for logging
+        use_bf16: Whether to use bfloat16 autocast
+        step: Current training step for logging
+    
+    Returns:
+        Dictionary with validation metrics
+    """
+    model.eval()
+    model.to(device)
+    
+    use_autocast = use_bf16 and device is not None and device.startswith("cuda") and torch.cuda.is_available()
+    
+    total_loss = 0
+    num_batches = 0
+    start_time = time.time()
+    
+    results = {}  # Initialize results dictionary
+    
+    with torch.no_grad():
+        for batch_in, batch_tgt in loader:
+            batch_in = batch_in.to(device)
+            batch_tgt = batch_tgt.to(device)
+            
+            with torch.amp.autocast(device_type='cuda', dtype=torch.bfloat16) if use_autocast else contextlib.nullcontext():
+                pred = model.forward(batch_in)
+                loss = next_step_loss(pred, batch_tgt)
+                metrics = next_step_metrics(pred, batch_tgt)
+            
+            total_loss += loss.item()
+            num_batches += 1
+            
+            # Accumulate metrics
+            for k, v in metrics.items():
+                if k not in results:
+                    results[k] = 0.0
+                results[k] += v
+    
+    # Average the metrics
+    results = {k: v / num_batches for k, v in results.items()}
+    avg_loss = total_loss / num_batches  # Calculate average loss
+    val_time = time.time() - start_time  # Calculate validation time
+    results["loss"] = avg_loss
+    results["time"] = val_time
+    
+    # Log metrics
+    if wandb_run is not None:
+        try:
+            log_dict = {f"val/{k}": v for k, v in results.items()}
+            if step is not None:
+                wandb_run.log(log_dict, step=step)
+            else:
+                wandb_run.log(log_dict)
+        except Exception:
+            pass
+    
+    print(f"Validation | loss {avg_loss:.4f} | time {val_time:.2f}s")
+    
+    return results
+
+def test(
+    loader: DataLoader,
+    model,
+    device: str = "cuda",
+    wandb_run = None,
+    use_bf16: bool = True,
+    save_predictions: bool = False,
+) -> Dict[str, float]:
+    """
+    Test function - computes final metrics and optionally saves predictions.
+    
+    Args:
+        loader: Test DataLoader
+        model: Model to test
+        device: Device to run on
+        wandb_run: Optional wandb run for logging
+        use_bf16: Whether to use bfloat16 autocast
+        save_predictions: Whether to save predictions for analysis
+    
+    Returns:
+        Dictionary with test metrics
+    """
+    model.eval()
+    model.to(device)
+    
+    use_autocast = use_bf16 and device is not None and device.startswith("cuda") and torch.cuda.is_available()
+    
+    total_loss = 0
+    num_batches = 0
+    start_time = time.time()
+    
+    results = {}  # Initialize results dictionary
+    
+    predictions = [] if save_predictions else None
+    targets = [] if save_predictions else None
+    
+    with torch.no_grad():
+        for batch_in, batch_tgt in loader:
+            batch_in = batch_in.to(device)
+            batch_tgt = batch_tgt.to(device)
+            
+            with torch.amp.autocast(device_type='cuda', dtype=torch.bfloat16) if use_autocast else contextlib.nullcontext():
+                pred = model.forward(batch_in)
+                loss = next_step_loss(pred, batch_tgt)
+                metrics = next_step_metrics(pred, batch_tgt)
+            
+            total_loss += loss.item()
+            num_batches += 1
+            
+            # Accumulate metrics
+            for k, v in metrics.items():
+                if k not in results:
+                    results[k] = 0.0
+                results[k] += v
+            
+            if save_predictions:
+                predictions.append(pred.cpu())
+                targets.append(batch_tgt.cpu())
+    
+    # Average the metrics
+    results = {k: v / num_batches for k, v in results.items()}
+    avg_loss = total_loss / num_batches  # Calculate average loss
+    test_time = time.time() - start_time  # Calculate test time
+    results["loss"] = avg_loss
+    results["time"] = test_time
+    
+    # Log metrics
+    if wandb_run is not None:
+        try:
+            wandb_run.log({f"test/{k}": v for k, v in results.items()})
+        except Exception:
+            pass
+    
+    print(f"Test | loss {avg_loss:.4f} | time {test_time:.2f}s")
+    
+    if save_predictions:
+        results["predictions"] = predictions
+        results["targets"] = targets
+    
+    return results
+
 
 def train(
     loader: DataLoader,
-    model, 
-    steps: int = 10_000,
+    model,
+    optimizer,
+    clip_grad: float = 1.0,
+    device: str = "cuda",
+    wandb_run = None,
+    use_bf16: bool = True,
+    step: Optional[int] = None,
+) -> Dict[str, float]:
+    """
+    Single training step (one epoch through the data).
+    
+    Args:
+        loader: Training DataLoader
+        model: Model to train
+        optimizer: Optimizer instance
+        clip_grad: Gradient clipping value
+        device: Device to run on
+        wandb_run: Optional wandb run for logging
+        use_bf16: Whether to use bfloat16 autocast
+        step: Current step for logging
+    
+    Returns:
+        Dictionary with training metrics
+    """
+    model.train()
+    model.to(device)
+    
+    use_autocast = use_bf16 and device is not None and device.startswith("cuda") and torch.cuda.is_available()
+    
+    total_loss = 0
+    start_time = time.time()
+    
+    for batch_in, batch_tgt in loader:
+        batch_in = batch_in.to(device)
+        batch_tgt = batch_tgt.to(device)
+        
+        with torch.amp.autocast(device_type='cuda', dtype=torch.bfloat16) if use_autocast else contextlib.nullcontext():
+            pred = model.forward(batch_in)
+            loss = next_step_loss(pred, batch_tgt)
+        
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
+        optimizer.step()
+        total_loss += loss.item()
+    
+    avg_loss = total_loss / len(loader)
+    train_time = time.time() - start_time
+    
+    # Log training metrics
+    if wandb_run is not None:
+        try:
+            log_dict = {
+                "train/loss": avg_loss,
+                "train/step_time": train_time
+            }
+            if step is not None:
+                wandb_run.log(log_dict, step=step)
+            else:
+                wandb_run.log(log_dict)
+        except Exception:
+            pass
+    
+    return {
+        "loss": avg_loss,
+        "time": train_time
+    }
+
+
+def train_with_validation(
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    model,
+    steps: int = 100,
+    val_every: int = 10,
     lr: float = 3e-4,
     clip_grad: float = 1.0,
     device: str = "cuda",
+    wandb_run = None,
+    use_bf16: bool = True,
 ):
-    model.train()
-
+    """
+    Training loop with periodic validation.
+    
+    Args:
+        train_loader: Training DataLoader
+        val_loader: Validation DataLoader
+        model: Model to train
+        steps: Number of training steps
+        val_every: Validate every N steps
+        lr: Learning rate
+        clip_grad: Gradient clipping value
+        device: Device to run on
+        wandb_run: Optional wandb run for logging
+        use_bf16: Whether to use bfloat16 autocast
+    
+    Returns:
+        Trained model
+    """
+    model.to(device)
+    
     opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.05)
-
+    best_val_loss = float('inf')
     
     for step in range(steps):
-        for batch_in, batch_tgt in loader:
-            batch_in = batch_in.to(device)   
-            batch_tgt = batch_tgt.to(device)
+        # Training step
+        train_metrics = train(
+            loader=train_loader,
+            model=model,
+            optimizer=opt,
+            clip_grad=clip_grad,
+            device=device,
+            wandb_run=wandb_run,
+            use_bf16=use_bf16,
+            step=step
+        )
+        
+        print(f"step {step} | train loss {train_metrics['loss']:.4f}")
+        
+        # Periodic validation
+        if step % val_every == 0 and step > 0:
+            val_metrics = validate(
+                loader=val_loader,
+                model=model,
+                device=device,
+                wandb_run=wandb_run,
+                use_bf16=use_bf16,
+                step=step
+            )
             
-
-            pred = model.forward(batch_in)   # returns next-step Batch
-            loss = next_step_loss(pred, batch_tgt)
-
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
-            opt.step()
-
-            if step % 5 == 0:
-                print(f"step {step} | loss {loss.item():.4f}")
-
+            # Save best model
+            if val_metrics["loss"] < best_val_loss:
+                best_val_loss = val_metrics["loss"]
+                print(f"New best validation loss: {best_val_loss:.4f}")
+                torch.save(model.state_dict(), 'checkpoints/best_model.pt')
+    
     return model

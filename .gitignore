@@ -3,3 +3,7 @@
 __pycache__/
 *.pyc
 *.pkl
+*.nc
+/test/*
+/wandb/*
+/checkpoints/*
