@@ -7,3 +7,6 @@ __pycache__/
 /test/*
 /wandb/*
 /checkpoints/*
+**/wandb/*
+*.out
+data_processing/test.sh

@@ -349,6 +349,6 @@ def train_with_validation(
             if val_metrics["loss"] < best_val_loss:
                 best_val_loss = val_metrics["loss"]
                 print(f"New best validation loss: {best_val_loss:.4f}")
-                torch.save(model.state_dict(), 'checkpoints/best_model.pt')
+                torch.save(model.state_dict(), '/pscratch/sd/g/gzhao27/OFM/checkpoints/best_model.pt')
     
     return model

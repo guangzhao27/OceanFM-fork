@@ -55,6 +55,7 @@ def main(cfg: DictConfig):
     # cfg is a DictConfig with sections `xarray` and `aurora_model`
     xcfg = cfg.xarray
     model_cfg = cfg.aurora_model
+    train_cfg = cfg.training
 
     data_path = '/pscratch/sd/g/gzhao27/OFM/data/combined_ncar_cesm2_omip2_Omon_gr_v20190802_006201-012212.nc'
 
@@ -63,8 +64,8 @@ def main(cfg: DictConfig):
     loaders = build_toy_train_test_dataloaders(
         path=data_path,
         cfg=xcfg,
-        batch_size=2,
-        num_workers=1,
+        batch_size=train_cfg.batch_size,
+        num_workers=train_cfg.num_workers,
         external_stats_2d=external_stats_2d,
         external_stats_3d=external_stats_3d,
     )
@@ -87,17 +88,18 @@ def main(cfg: DictConfig):
         train_loader=train_loader,
         val_loader=val_loader,
         model=model,
-        steps=3,
-        val_every=1,
-        lr=3e-4,
-        clip_grad=1.0,
+        steps=train_cfg.steps,
+        val_every=train_cfg.val_every,
+        lr=train_cfg.lr,
+        clip_grad=train_cfg.clip_grad,
         wandb_run=wandb_run,
+        use_bf16=train_cfg.use_bf16,
     )
     print('training done.')
 
     # Load best model for testing
     try:
-        model.load_state_dict(torch.load('checkpoints/best_model.pt'))
+        model.load_state_dict(torch.load('/pscratch/sd/g/gzhao27/OFM/checkpoints/best_model.pt'))
         print('Loaded best model for testing')
     except Exception as e:
         print(f'Warning: Could not load best model: {e}. Using final model state.')
