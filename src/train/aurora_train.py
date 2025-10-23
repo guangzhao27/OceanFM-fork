@@ -2,6 +2,8 @@ import torch
 from torch.utils.data import Dataset, DataLoader
 from .loss import next_step_loss, next_step_metrics
 import time
+import os
+from datetime import datetime
 import wandb
 import contextlib
 from typing import Optional, List, Dict
@@ -312,12 +314,28 @@ def train_with_validation(
         use_bf16: Whether to use bfloat16 autocast
     
     Returns:
-        Trained model
+        Tuple[model, best_val_loss, best_checkpoint_path]
     """
     model.to(device)
     
     opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.05)
     best_val_loss = float('inf')
+    best_ckpt_path = None
+
+    # Prepare checkpoint filename components
+    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+    run_name = None
+    try:
+        if wandb_run is not None:
+            run_name = getattr(wandb_run, 'name', None) or getattr(wandb_run, 'id', None)
+    except Exception:
+        pass
+    if run_name is None:
+        run_name = 'no-wandb'
+    ckpt_dir = '/pscratch/sd/g/gzhao27/OFM/checkpoints'
+    os.makedirs(ckpt_dir, exist_ok=True)
+    ckpt_filename = f"{ts}_{run_name}_best_model.pt"
+    ckpt_fullpath = os.path.join(ckpt_dir, ckpt_filename)
     
     for step in range(steps):
         # Training step
@@ -334,8 +352,10 @@ def train_with_validation(
         
         print(f"step {step} | train loss {train_metrics['loss']:.4f}")
         
-        # Periodic validation
-        if step % val_every == 0 and step > 0:
+        # Periodic validation (every val_every) and always validate at the final step
+        is_periodic = (step % val_every == 0 and step > 0)
+        is_final = (step == steps - 1)
+        if is_periodic or is_final:
             val_metrics = validate(
                 loader=val_loader,
                 model=model,
@@ -349,6 +369,8 @@ def train_with_validation(
             if val_metrics["loss"] < best_val_loss:
                 best_val_loss = val_metrics["loss"]
                 print(f"New best validation loss: {best_val_loss:.4f}")
-                torch.save(model.state_dict(), '/pscratch/sd/g/gzhao27/OFM/checkpoints/best_model.pt')
+                torch.save(model.state_dict(), ckpt_fullpath)
+                best_ckpt_path = ckpt_fullpath
+                print(f"Saved best model to: {best_ckpt_path}")
     
-    return model
+    return model, best_val_loss, best_ckpt_path

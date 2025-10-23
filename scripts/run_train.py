@@ -77,7 +77,7 @@ def main(cfg: DictConfig):
     # Initialize wandb run and config
     wandb_run = wandb.init(
         project="aurora-training",
-        name="run_train",
+        name=cfg.wandb.run_name,
     )
 
     model = train(

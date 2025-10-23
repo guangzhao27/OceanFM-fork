@@ -11,4 +11,4 @@ cd /pscratch/sd/g/gzhao27/OFM
 source ~/anaconda3/etc/profile.d/conda.sh
 conda activate general
 
-python -u /pscratch/sd/g/gzhao27/OFM/scripts/toy_train.py
+python -u /pscratch/sd/g/gzhao27/OFM/scripts/toy_train.py xarray.history=3 wandb.name=toy_run_history3

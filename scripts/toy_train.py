@@ -7,6 +7,7 @@ sys.path.append(str(repo_root))
 
 # removed hydra import; use OmegaConf to load yaml directly
 from omegaconf import OmegaConf, DictConfig
+import hydra
 
 from src.models.aurora_wrappers import build_aurora_model
 from src.data.loaders import build_loader_from_xarray, build_toy_train_test_dataloaders
@@ -51,6 +52,7 @@ def dummy_var_stats(cfg):
 
 
 
+@hydra.main(version_base=None, config_path="../configs", config_name="config")
 def main(cfg: DictConfig):
     # cfg is a DictConfig with sections `xarray` and `aurora_model`
     xcfg = cfg.xarray
@@ -78,13 +80,12 @@ def main(cfg: DictConfig):
     model = build_aurora_model(xcfg, model_cfg, use_small_model=True)
     print('model built.')
 
-    # Initialize wandb run and config
-    wandb_run = wandb.init(
-        project="aurora-training",
-        name="run_train",
-    )
+    # Initialize wandb run and config from YAML (with CLI overrides via Hydra)
+    wandb_project = str(getattr(cfg, 'wandb', {}).get('project', 'aurora-training'))
+    wandb_name = str(getattr(cfg, 'wandb', {}).get('name', 'run_train'))
+    wandb_run = wandb.init(project=wandb_project, name=wandb_name)
     
-    model = train_with_validation(
+    model, best_val, best_ckpt = train_with_validation(
         train_loader=train_loader,
         val_loader=val_loader,
         model=model,
@@ -95,12 +96,17 @@ def main(cfg: DictConfig):
         wandb_run=wandb_run,
         use_bf16=train_cfg.use_bf16,
     )
-    print('training done.')
+    print('training done. best val loss:', best_val)
+    if best_ckpt:
+        print(f"Best checkpoint saved at: {best_ckpt}")
 
     # Load best model for testing
     try:
-        model.load_state_dict(torch.load('/pscratch/sd/g/gzhao27/OFM/checkpoints/best_model.pt'))
-        print('Loaded best model for testing')
+        if best_ckpt:
+            model.load_state_dict(torch.load(best_ckpt))
+            print('Loaded best model for testing')
+        else:
+            print('Warning: No best checkpoint path returned; using final model state.')
     except Exception as e:
         print(f'Warning: Could not load best model: {e}. Using final model state.')
 
@@ -123,9 +129,5 @@ def main(cfg: DictConfig):
 
     return model, test_metrics 
 
-# replace plain __main__ entry with Hydra-decorated main
 if __name__ == "__main__":
-    # load config.yaml directly (no hydra decorator/wrapper)
-    cfg_path = repo_root / "configs" / "config.yaml"
-    cfg = OmegaConf.load(str(cfg_path))
-    main(cfg)
+    main()

@@ -33,3 +33,29 @@ training:
   batch_size: 2
   num_workers: 1
   use_bf16: true
+
+# Optuna tuning configuration
+tuning:
+  enabled: false
+  n_trials: 20
+  direction: minimize  # we minimize validation loss
+  sampler: tpe          # or 'random'
+  pruner: median        # or 'none'
+  # Search space definitions. If a value is a single scalar, it's treated as fixed.
+  space:
+    lr:
+      type: float
+      low: 1.0e-5
+      high: 1.0e-3
+      log: true
+    clip_grad:
+      type: float
+      low: 0.5
+      high: 2.0
+    batch_size:
+      type: int
+      choices: [1, 2, 4]
+
+wandb:
+  project: aurora-training
+  name: run_train
