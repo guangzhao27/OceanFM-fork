@@ -78,12 +78,18 @@ def main(cfg: DictConfig):
     
     # pass aurora model config to builder
     model = build_aurora_model(xcfg, model_cfg, use_small_model=True)
-    print('model built.')
+    
+    total_params = sum(p.numel() for p in model.parameters())
+    print(f"model built, Total parameters: {total_params/1e9:.2f} b")
 
-    # Initialize wandb run and config from YAML (with CLI overrides via Hydra)
-    wandb_project = str(getattr(cfg, 'wandb', {}).get('project', 'aurora-training'))
-    wandb_name = str(getattr(cfg, 'wandb', {}).get('name', 'run_train'))
-    wandb_run = wandb.init(project=wandb_project, name=wandb_name)
+
+    # Initialize wandb run based on config flag
+    wandb_enabled = bool(getattr(cfg, 'wandb', {}).get('enabled', True))
+    wandb_run = None
+    if wandb_enabled:
+        wandb_project = str(getattr(cfg, 'wandb', {}).get('project', 'aurora-training'))
+        wandb_name = str(getattr(cfg, 'wandb', {}).get('name', 'run_train'))
+        wandb_run = wandb.init(project=wandb_project, name=wandb_name)
     
     model, best_val, best_ckpt = train_with_validation(
         train_loader=train_loader,
@@ -95,6 +101,7 @@ def main(cfg: DictConfig):
         clip_grad=train_cfg.clip_grad,
         wandb_run=wandb_run,
         use_bf16=train_cfg.use_bf16,
+        ds_train_cfg=train_cfg.deepspeed,
     )
     print('training done. best val loss:', best_val)
     if best_ckpt:
@@ -122,10 +129,11 @@ def main(cfg: DictConfig):
     )
     print(f"Test metrics: {test_metrics}")
     
-    try:
-        wandb.finish()
-    except Exception:
-        pass
+    if wandb_enabled:
+        try:
+            wandb.finish()
+        except Exception:
+            pass
 
     return model, test_metrics 
 

@@ -1,0 +1,5 @@
+best_params:
+  lr: 0.00021137059440645722
+  clip_grad: 0.9675666141341164
+  batch_size: 2
+best_value: 0.1323174293394442

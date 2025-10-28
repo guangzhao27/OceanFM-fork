@@ -1,0 +1,14 @@
+/data/*
+*.ipynb
+__pycache__/
+*.pyc
+*.pkl
+*.nc
+/test/*
+/wandb/*
+/checkpoints/*
+**/wandb/*
+*.out
+data_processing/test.sh
+outputs/*
+readme.txt

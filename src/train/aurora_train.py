@@ -7,6 +7,9 @@ from datetime import datetime
 import wandb
 import contextlib
 from typing import Optional, List, Dict
+import deepspeed
+from omegaconf import OmegaConf
+import torch.distributed as dist
 
 # def train(
 #     loader: DataLoader,
@@ -82,7 +85,6 @@ def validate(
         Dictionary with validation metrics
     """
     model.eval()
-    model.to(device)
     
     use_autocast = use_bf16 and device is not None and device.startswith("cuda") and torch.cuda.is_available()
     
@@ -198,6 +200,14 @@ def test(
     test_time = time.time() - start_time  # Calculate test time
     results["loss"] = avg_loss
     results["time"] = test_time
+    # Attach CUDA memory stats if available
+    try:
+        if torch.cuda.is_available() and (device is not None and str(device).startswith("cuda")):
+            results["mem_alloc_gb"] = float(torch.cuda.memory_allocated() / 1e9)
+            results["mem_reserved_gb"] = float(torch.cuda.memory_reserved() / 1e9)
+            results["mem_max_alloc_gb"] = float(torch.cuda.max_memory_allocated() / 1e9)
+    except Exception:
+        pass
     
     # Log metrics
     if wandb_run is not None:
@@ -224,6 +234,7 @@ def train(
     wandb_run = None,
     use_bf16: bool = True,
     step: Optional[int] = None,
+    ds_engine = None,
 ) -> Dict[str, float]:
     """
     Single training step (one epoch through the data).
@@ -242,7 +253,6 @@ def train(
         Dictionary with training metrics
     """
     model.train()
-    model.to(device)
     
     use_autocast = use_bf16 and device is not None and device.startswith("cuda") and torch.cuda.is_available()
     
@@ -254,13 +264,24 @@ def train(
         batch_tgt = batch_tgt.to(device)
         
         with torch.amp.autocast(device_type='cuda', dtype=torch.bfloat16) if use_autocast else contextlib.nullcontext():
-            pred = model.forward(batch_in)
-            loss = next_step_loss(pred, batch_tgt)
+            # pred = model.forward(batch_in)
+            # loss = next_step_loss(pred, batch_tgt)
         
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
-        optimizer.step()
+            if ds_engine is not None:
+                pred = ds_engine(batch_in)
+                loss = next_step_loss(pred, batch_tgt)
+                ds_engine.zero_grad()
+                ds_engine.backward(loss)
+                # rely on DeepSpeed for gradient clipping per config
+                ds_engine.step()
+                # print("loss (deepspeed):", loss.item())
+            else:
+                pred = model.forward(batch_in)
+                loss = next_step_loss(pred, batch_tgt)
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
+                optimizer.step()
         total_loss += loss.item()
     
     avg_loss = total_loss / len(loader)
@@ -273,6 +294,11 @@ def train(
                 "train/loss": avg_loss,
                 "train/step_time": train_time
             }
+            # Add CUDA mem stats if available
+            if torch.cuda.is_available() and (device is not None and str(device).startswith("cuda")):
+                log_dict["train/mem_alloc_gb"] = float(torch.cuda.memory_allocated() / 1e9)
+                log_dict["train/mem_reserved_gb"] = float(torch.cuda.memory_reserved() / 1e9)
+                log_dict["train/mem_max_alloc_gb"] = float(torch.cuda.max_memory_allocated() / 1e9)
             if step is not None:
                 wandb_run.log(log_dict, step=step)
             else:
@@ -297,6 +323,7 @@ def train_with_validation(
     device: str = "cuda",
     wandb_run = None,
     use_bf16: bool = True,
+    ds_cfg: Optional[Dict] = None,
 ):
     """
     Training loop with periodic validation.
@@ -319,6 +346,16 @@ def train_with_validation(
     model.to(device)
     
     opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.05)
+    ds_engine = None
+    if ds_cfg is not None and ds_cfg.get('enabled', False):
+        ds_config = ds_cfg.config
+        ds_engine, opt, _, _ = deepspeed.initialize(
+            model=model,
+            optimizer=opt,
+            model_parameters=model.parameters(),
+            config=ds_config,
+        )
+        print("Initialized DeepSpeed engine.")
     best_val_loss = float('inf')
     best_ckpt_path = None
 
@@ -338,6 +375,12 @@ def train_with_validation(
     ckpt_fullpath = os.path.join(ckpt_dir, ckpt_filename)
     
     for step in range(steps):
+        # Reset CUDA peak memory stats at the start of each step for clearer per-step max values
+        try:
+            if torch.cuda.is_available() and (device is not None and str(device).startswith("cuda")):
+                torch.cuda.reset_peak_memory_stats()
+        except Exception:
+            pass
         # Training step
         train_metrics = train(
             loader=train_loader,
@@ -347,7 +390,8 @@ def train_with_validation(
             device=device,
             wandb_run=wandb_run,
             use_bf16=use_bf16,
-            step=step
+            step=step,
+            ds_engine=ds_engine,
         )
         
         print(f"step {step} | train loss {train_metrics['loss']:.4f}")

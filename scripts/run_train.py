@@ -15,6 +15,7 @@ from src.train.aurora_train import train, train_with_validation
 from aurora.normalisation import locations, scales
 import numpy as np
 import wandb
+import torch
 
 def aurora_stats_update(var_2d_dict, var_3d_dict, levels):
     for v in var_2d_dict:
@@ -54,6 +55,7 @@ def main(cfg: DictConfig):
     # cfg is a DictConfig with sections `xarray` and `aurora_model`
     xcfg = cfg.xarray
     model_cfg = cfg.aurora_model
+    train_cfg = cfg.training
 
     data_path = '/pscratch/sd/g/gzhao27/OFM/data/combined_ncar_cesm2_omip2_Omon_gr_v20190802_006201-012212.nc'
     file_paths = [data_path]
@@ -74,11 +76,13 @@ def main(cfg: DictConfig):
     model = build_aurora_model(xcfg, model_cfg, use_small_model=True)
     print('model built.')
 
-    # Initialize wandb run and config
-    wandb_run = wandb.init(
-        project="aurora-training",
-        name=cfg.wandb.run_name,
-    )
+    # Initialize wandb run and config if enabled
+    wandb_enabled = bool(getattr(cfg, 'wandb', {}).get('enabled', True))
+    wandb_run = None
+    if wandb_enabled:
+        wandb_project = str(getattr(cfg, 'wandb', {}).get('project', 'aurora-training'))
+        wandb_name = str(getattr(cfg, 'wandb', {}).get('name', 'run_train'))
+        wandb_run = wandb.init(project=wandb_project, name=wandb_name)
 
     model = train(
         loader=train_loader,
@@ -87,13 +91,15 @@ def main(cfg: DictConfig):
         lr=3e-4,
         clip_grad=1.0,
         wandb_run=wandb_run,
+        use_bf16=train_cfg.use_bf16,
     )
     print('training done.')
 
-    try:
-        wandb.finish()
-    except Exception:
-        pass
+    if wandb_enabled:
+        try:
+            wandb.finish()
+        except Exception:
+            pass
 
     return model 
 

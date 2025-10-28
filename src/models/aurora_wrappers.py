@@ -10,7 +10,8 @@ def build_aurora_model(xcfg, model_cfg, use_small_model=False) -> AuroraPretrain
             surf_vars = xcfg.var_2d_names,
             atmos_vars = xcfg.var_3d_names,
             static_vars = xcfg.static_names,
-            bf16_mode=False, stabilise_level_agg=False
+            bf16_mode=False, stabilise_level_agg=False, 
+            max_history_size=model_cfg.max_history_size,
             )
     else:
         model = AuroraPretrained(
@@ -25,7 +26,8 @@ def build_aurora_model(xcfg, model_cfg, use_small_model=False) -> AuroraPretrain
             patch_size = model_cfg.patch_size,
             embed_dim = model_cfg.embed_dim,
             num_heads = model_cfg.num_heads,
-            bf16_mode=model_cfg.bf16_mode,
-            stabilise_time_agg=model_cfg.stabilise_time_agg,
+            bf16_mode=model_cfg.bf_16_mode,
+            stabilise_level_agg=False, 
+            max_history_size=model_cfg.max_history_size,
             )
     return model

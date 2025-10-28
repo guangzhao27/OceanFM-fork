@@ -130,6 +130,7 @@ def objective_builder(cfg: DictConfig):
             clip_grad=clip_grad,
             wandb_run=wandb_run,
             use_bf16=cfg.training.use_bf16,
+            ds_cfg=cfg.training.get('deepspeed', None),
         )
 
         # Report to Optuna (minimize loss)
