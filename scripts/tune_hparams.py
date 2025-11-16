@@ -168,4 +168,26 @@ def main(cfg: DictConfig):
 
 
 if __name__ == '__main__':
+    import sys
+    
+    # Filter out DeepSpeed-specific arguments that Hydra doesn't recognize
+    filtered_args = []
+    i = 0
+    while i < len(sys.argv):
+        arg = sys.argv[i]
+        # Skip --local_rank and similar DeepSpeed arguments
+        if arg.startswith('--local_rank'):
+            i += 1  # Skip this argument
+            # If it's --local_rank=N format, we're done
+            # If it's --local_rank N format, skip the next arg too
+            if '=' not in arg and i < len(sys.argv) and not sys.argv[i].startswith('--'):
+                i += 1
+        else:
+            filtered_args.append(arg)
+            i += 1
+    
+    # Replace sys.argv with filtered arguments
+    sys.argv = filtered_args
+    
     main()
+

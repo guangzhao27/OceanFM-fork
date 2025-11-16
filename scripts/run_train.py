@@ -105,6 +105,22 @@ def main(cfg: DictConfig):
 
 # replace plain __main__ entry with Hydra-decorated main
 if __name__ == "__main__":
+    import sys
+    
+    # Filter out DeepSpeed-specific arguments
+    filtered_args = []
+    i = 0
+    while i < len(sys.argv):
+        arg = sys.argv[i]
+        if arg.startswith('--local_rank'):
+            i += 1
+            if '=' not in arg and i < len(sys.argv) and not sys.argv[i].startswith('--'):
+                i += 1
+        else:
+            filtered_args.append(arg)
+            i += 1
+    sys.argv = filtered_args
+    
     # load config.yaml directly (no hydra decorator/wrapper)
     cfg_path = repo_root / "configs" / "config.yaml"
     cfg = OmegaConf.load(str(cfg_path))

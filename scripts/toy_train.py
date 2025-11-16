@@ -17,6 +17,7 @@ from aurora.normalisation import locations, scales
 import numpy as np
 import wandb
 import torch
+import os
 
 def aurora_stats_update(var_2d_dict, var_3d_dict, levels):
     for v in var_2d_dict:
@@ -55,6 +56,7 @@ def dummy_var_stats(cfg):
 @hydra.main(version_base=None, config_path="../configs", config_name="config")
 def main(cfg: DictConfig):
     # cfg is a DictConfig with sections `xarray` and `aurora_model`
+    print(f"Current working directory: {os.getcwd()}")
     xcfg = cfg.xarray
     model_cfg = cfg.aurora_model
     train_cfg = cfg.training
@@ -77,7 +79,9 @@ def main(cfg: DictConfig):
     print('loader built.')
     
     # pass aurora model config to builder
-    model = build_aurora_model(xcfg, model_cfg, use_small_model=True)
+    # Check if use_small_model override is provided
+    use_small = train_cfg.get('use_small_model', True)
+    model = build_aurora_model(xcfg, model_cfg, use_small_model=use_small)
     
     total_params = sum(p.numel() for p in model.parameters())
     print(f"model built, Total parameters: {total_params/1e9:.2f} b")
@@ -130,10 +134,7 @@ def main(cfg: DictConfig):
     print(f"Test metrics: {test_metrics}")
     
     if wandb_enabled:
-        try:
-            wandb.finish()
-        except Exception:
-            pass
+        wandb.finish()
 
     return model, test_metrics 
 

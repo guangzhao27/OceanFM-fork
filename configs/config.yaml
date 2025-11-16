@@ -14,17 +14,58 @@ xarray:
   samples_per_epoch: 1000
 
 aurora_model:
-  encoder_depths: [6, 10, 8]
-  encoder_num_heads: [8, 16, 32]
-  decoder_depths: [8, 10, 6]
-  decoder_num_heads: [32, 16, 8]
+  # Current active stage: S, M, or L
+  stage: M
+  
+  encoder_depths: [4, 8, 4]
+  decoder_depths: [4, 8, 4]
+  encoder_num_heads: [6, 12, 24]
+  decoder_num_heads: [24, 12, 6]
   latent_levels: 4
   patch_size: 4
-  embed_dim: 512
+  embed_dim: 384
   num_heads: 16
-  bf_16_mode: true
+  bf_16_mode: false
   stabilise_time_agg: false
   max_history_size: 2
+
+# Model stage configurations: S (Small), M (Medium), L (Large)
+model_stages:
+  S:
+    encoder_depths: [2, 4, 2]
+    decoder_depths: [2, 4, 2]
+    encoder_num_heads: [4, 8, 16]
+    decoder_num_heads: [16, 8, 4]
+    embed_dim: 256
+    num_heads: 8
+    latent_levels: 3
+    patch_size: 4
+  
+  M:
+    encoder_depths: [4, 8, 4]
+    decoder_depths: [4, 8, 4]
+    encoder_num_heads: [6, 12, 24]
+    decoder_num_heads: [24, 12, 6]
+    latent_levels: 4
+    patch_size: 4
+    embed_dim: 384
+    num_heads: 16
+    bf_16_mode: false
+    stabilise_time_agg: false
+    max_history_size: 2
+  
+  L:
+    encoder_depths: [6, 8, 10]
+    decoder_depths: [10, 8, 6]
+    encoder_num_heads: [8, 16, 32]
+    decoder_num_heads: [32, 16, 8]
+    latent_levels: 4
+    patch_size: 4
+    embed_dim: 512
+    num_heads: 16
+    bf_16_mode: false
+    stabilise_time_agg: false
+    max_history_size: 2
 
 training:
   steps: 500
@@ -34,14 +75,16 @@ training:
   batch_size: 2
   num_workers: 1
   use_bf16: true
+  use_small_model: true  # Set to false for full Aurora model
   deepspeed:
     enabled: false
     config:
-      train_batch_size: 2
+      train_batch_size: 8
       gradient_accumulation_steps: 1
       wall_clock_breakdown: false
       zero_optimization:
         stage: 0
+        contiguous_gradients: false
       gradient_clipping: 1.0
 
 # Optuna tuning configuration

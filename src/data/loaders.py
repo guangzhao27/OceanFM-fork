@@ -88,9 +88,9 @@ def build_toy_train_test_dataloaders(
     cfg: XarrayConfig = XarrayConfig(),
     batch_size: int = 4,
     num_workers: int = 4,
-    train_ratio: float = 0.7,
+    train_ratio: float = 0.1,
     val_ratio: float = 0.15,
-    test_ratio: float = 0.15,
+    test_ratio: float = 0.75,
     external_stats_2d: Optional[Dict[str, Tuple[float, float]]] = None,
     external_stats_3d: Optional[Dict[str, Tuple[float, float]]] = None,
 ) -> Dict[str, DataLoader]:

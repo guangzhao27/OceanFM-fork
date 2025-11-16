@@ -255,7 +255,7 @@ def train(
     model.train()
     
     use_autocast = use_bf16 and device is not None and device.startswith("cuda") and torch.cuda.is_available()
-    
+    print("use_bf16:", use_bf16)
     total_loss = 0
     start_time = time.time()
     
@@ -275,6 +275,15 @@ def train(
                 # rely on DeepSpeed for gradient clipping per config
                 ds_engine.step()
                 # print("loss (deepspeed):", loss.item())
+                rank = torch.distributed.get_rank()
+                mem_allocated = torch.cuda.memory_allocated() / (1024 ** 3)
+                mem_reserved = torch.cuda.memory_reserved() / (1024 ** 3)
+                mem_max_allocated = torch.cuda.max_memory_allocated() / (1024 ** 3)
+
+                print(f"[Rank {rank}] GPU memory allocated: {mem_allocated:.2f} GB | reserved: {mem_reserved:.2f} GB | max allocated: {mem_max_allocated:.2f} GB")
+                print(f"[Rank {rank}] Training step completed. Exiting.")
+                deepspeed.comm.barrier()
+                
             else:
                 pred = model.forward(batch_in)
                 loss = next_step_loss(pred, batch_tgt)
@@ -283,6 +292,8 @@ def train(
                 torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
                 optimizer.step()
         total_loss += loss.item()
+    
+    
     
     avg_loss = total_loss / len(loader)
     train_time = time.time() - start_time
@@ -323,7 +334,7 @@ def train_with_validation(
     device: str = "cuda",
     wandb_run = None,
     use_bf16: bool = True,
-    ds_cfg: Optional[Dict] = None,
+    ds_train_cfg: Optional[Dict] = None,
 ):
     """
     Training loop with periodic validation.
@@ -339,16 +350,25 @@ def train_with_validation(
         device: Device to run on
         wandb_run: Optional wandb run for logging
         use_bf16: Whether to use bfloat16 autocast
+        ds_train_cfg: DeepSpeed configuration dictionary
     
     Returns:
         Tuple[model, best_val_loss, best_checkpoint_path]
     """
+    # Initialize DeepSpeed distributed backend if using DeepSpeed
+    if ds_train_cfg is not None and ds_train_cfg.get('enabled', False):
+        try:
+            deepspeed.init_distributed()
+        except Exception as e:
+            print(f"Warning: Failed to initialize DeepSpeed distributed: {e}")
+    
     model.to(device)
     
     opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.05)
     ds_engine = None
-    if ds_cfg is not None and ds_cfg.get('enabled', False):
-        ds_config = ds_cfg.config
+    if ds_train_cfg is not None and ds_train_cfg.get('enabled', False):
+        # Convert OmegaConf DictConfig to plain dict for DeepSpeed
+        ds_config = OmegaConf.to_container(ds_train_cfg.config, resolve=True)
         ds_engine, opt, _, _ = deepspeed.initialize(
             model=model,
             optimizer=opt,
