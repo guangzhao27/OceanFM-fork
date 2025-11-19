@@ -14,9 +14,9 @@ conda activate OFM
 # PyTorch memory optimization
 export PYTORCH_CUDA_ALLOC_CONF="max_split_size_mb:128,expandable_segments:True"
 
-# Set number of GPUs to use
-NUM_GPUS=1
-NUM_NODES=1
+# get number of GPUs and nodes from slurm
+NUM_GPUS=$SLURM_GPUS_PER_NODE
+NUM_NODES=$SLURM_NNODES
 
 echo "========================================"
 echo "DeepSpeed Multi-GPU Training"

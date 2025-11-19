@@ -276,12 +276,13 @@ def train(
                 ds_engine.step()
                 # print("loss (deepspeed):", loss.item())
                 rank = torch.distributed.get_rank()
+                global_rank = deepspeed.comm.get_global_rank()
                 mem_allocated = torch.cuda.memory_allocated() / (1024 ** 3)
                 mem_reserved = torch.cuda.memory_reserved() / (1024 ** 3)
                 mem_max_allocated = torch.cuda.max_memory_allocated() / (1024 ** 3)
 
-                print(f"[Rank {rank}] GPU memory allocated: {mem_allocated:.2f} GB | reserved: {mem_reserved:.2f} GB | max allocated: {mem_max_allocated:.2f} GB")
-                print(f"[Rank {rank}] Training step completed. Exiting.")
+                print(f"[Global Rank {global_rank}][Local GPU {rank}] GPU memory allocated: {mem_allocated:.2f} GB | reserved: {mem_reserved:.2f} GB | max allocated: {mem_max_allocated:.2f} GB")
+                print(f"[Global Rank {global_rank}][Local GPU {rank}] Training step completed. Exiting.")
                 deepspeed.comm.barrier()
                 
             else:

@@ -17,21 +17,21 @@ xarray:
   samples_per_epoch: 1000
 
 aurora_model:
-  encoder_depths: [6, 8, 10]
-  decoder_depths: [10, 8, 6]
-  encoder_num_heads: [8, 16, 32]
-  decoder_num_heads: [32, 16, 8]
+  encoder_depths: [4, 8, 4]
+  decoder_depths: [4, 8, 4]
+  encoder_num_heads: [6, 12, 24]
+  decoder_num_heads: [24, 12, 6]
   latent_levels: 4
   patch_size: 4
-  embed_dim: 512
+  embed_dim: 384
   num_heads: 16
   bf_16_mode: false
   stabilise_time_agg: false
   max_history_size: 2
 
 training:
-  steps: 1
-  val_every: 50
+  steps: 10
+  val_every: 5
   lr: 3e-4
   clip_grad: 1.0
   batch_size: 1  # Micro batch size per GPU (matches run_big_toy.sh)
