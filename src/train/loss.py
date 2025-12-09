@@ -4,14 +4,40 @@ from aurora import Batch
 
 
 def mae_ignore_nan(pred: torch.Tensor, tgt: torch.Tensor, dim=None):
+    # Mask based on tgt only
     mask = torch.isfinite(tgt)
+
+    # Validation: pred must be finite wherever tgt is valid
+    if torch.any(~torch.isfinite(pred[mask])):
+        raise ValueError("pred contains NaNs or Infs where tgt is valid.")
+
     denom = mask.sum(dim=dim).clamp_min(1)
-    return (torch.abs(pred - tgt) * mask).sum(dim=dim) / denom
+
+    # compute |pred - tgt| but ignore masked-out regions
+    diff = torch.abs(pred - tgt).masked_fill(~mask, 0.0)
+
+    return diff.sum(dim=dim) / denom
 
 def mse_ignore_nan(pred: torch.Tensor, tgt: torch.Tensor, dim=None):
+    # mask valid target values
     mask = torch.isfinite(tgt)
+    
+    if torch.any(~torch.isfinite(pred[mask])):
+        #number of pred is NaN or Inf
+        print(pred)
+        raise ValueError("pred contains NaNs or Infs where tgt is valid.")
+    # avoid NaNs from pred (optional but safer)
+    
+    pred_masked = pred.masked_fill(~mask, 0.0)
+    tgt_masked = tgt.masked_fill(~mask, 0.0)
+
+    diff2 = (pred_masked - tgt_masked).pow(2)
+    
+    # diff2 = (pred - tgt) ** 2
+    # diff2 = diff2.masked_fill(~mask, 0.0)
+
     denom = mask.sum(dim=dim).clamp_min(1)
-    return ((pred - tgt)**2 * mask).sum(dim=dim) / denom
+    return diff2.sum(dim=dim) / denom
 
 def next_step_loss(pred: Batch, tgt: Batch,) -> torch.Tensor:
     """
@@ -39,12 +65,26 @@ def next_step_loss(pred: Batch, tgt: Batch,) -> torch.Tensor:
 
 # relative mse loss as a metric
 def rel_mse_ignore_nan(pred: torch.Tensor, tgt: torch.Tensor, dim=None):
+    # Mask only based on target
     mask = torch.isfinite(tgt)
-    # Calculate mean squared error
-    mse = ((pred - tgt)**2 * mask).sum(dim=dim) / mask.sum(dim=dim).clamp_min(1)
-    # Calculate mean squared value of target
-    mean_sq_tgt = (tgt**2 * mask).sum(dim=dim) / mask.sum(dim=dim).clamp_min(1)
-    # Relative MSE is MSE divided by mean squared target value
+
+    # If pred has NaNs inside valid positions → this is an error
+    if torch.any(~torch.isfinite(pred[mask])):
+        raise ValueError("pred contains NaNs or Infs where tgt is valid.")
+
+    # Denominator = count of valid entries
+    denom = mask.sum(dim=dim)
+    assert denom>0
+
+    # MSE ignoring invalid target positions
+    diff2 = (pred - tgt).pow(2).masked_fill(~mask, 0.0)
+    mse = diff2.sum(dim=dim) / denom
+
+    # Mean squared target (ignoring invalid)
+    tgt2 = tgt.pow(2).masked_fill(~mask, 0.0)
+    mean_sq_tgt = tgt2.sum(dim=dim) / denom
+
+    # Avoid divide by zero
     return mse / mean_sq_tgt.clamp_min(1e-6)
 
 def next_step_metrics(pred: Batch, tgt: Batch,) -> dict:

@@ -17,7 +17,7 @@ export PYTORCH_CUDA_ALLOC_CONF="max_split_size_mb:128,expandable_segments:True"
 python -u /pscratch/sd/g/gzhao27/OFM/scripts/toy_train.py \
     xarray.history=2 \
     aurora_model.max_history_size=2 \
-    training.steps=1 \
+    training.steps=10 \
     training.batch_size=1 \
     training.use_small_model=false \
     training.deepspeed.enabled=true \

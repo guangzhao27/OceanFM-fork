@@ -253,13 +253,14 @@ def train(
         Dictionary with training metrics
     """
     model.train()
+    model.to(device)
     
     use_autocast = use_bf16 and device is not None and device.startswith("cuda") and torch.cuda.is_available()
     print("use_bf16:", use_bf16)
     total_loss = 0
     start_time = time.time()
-    
-    for batch_in, batch_tgt in loader:
+
+    for i, (batch_in, batch_tgt) in enumerate(loader):
         batch_in = batch_in.to(device)
         batch_tgt = batch_tgt.to(device)
         
@@ -275,14 +276,16 @@ def train(
                 # rely on DeepSpeed for gradient clipping per config
                 ds_engine.step()
                 # print("loss (deepspeed):", loss.item())
-                rank = torch.distributed.get_rank()
-                global_rank = deepspeed.comm.get_global_rank()
-                mem_allocated = torch.cuda.memory_allocated() / (1024 ** 3)
-                mem_reserved = torch.cuda.memory_reserved() / (1024 ** 3)
-                mem_max_allocated = torch.cuda.max_memory_allocated() / (1024 ** 3)
+                
+                if i == 0:
+                    global_rank = ds_engine.global_rank
+                    node_rank = os.environ.get("SLURM_NODEID", -1)
+                    mem_allocated = torch.cuda.memory_allocated() / (1024 ** 3)
+                    mem_reserved = torch.cuda.memory_reserved() / (1024 ** 3)
+                    mem_max_allocated = torch.cuda.max_memory_allocated() / (1024 ** 3)
 
-                print(f"[Global Rank {global_rank}][Local GPU {rank}] GPU memory allocated: {mem_allocated:.2f} GB | reserved: {mem_reserved:.2f} GB | max allocated: {mem_max_allocated:.2f} GB")
-                print(f"[Global Rank {global_rank}][Local GPU {rank}] Training step completed. Exiting.")
+                    print(f"[Global Rank {global_rank}] GPU memory allocated: {mem_allocated:.2f} GB | reserved: {mem_reserved:.2f} GB | max allocated: {mem_max_allocated:.2f} GB")
+                    print(f"[Global Rank {global_rank}] Training step completed. Exiting.")
                 deepspeed.comm.barrier()
                 
             else:
@@ -292,12 +295,15 @@ def train(
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
                 optimizer.step()
+            
         total_loss += loss.item()
+        # print('loss',loss.item())
     
     
     
     avg_loss = total_loss / len(loader)
     train_time = time.time() - start_time
+    print(f"Training | loss {avg_loss:.4f} | time {train_time:.2f}s")
     
     # Log training metrics
     if wandb_run is not None:
@@ -363,7 +369,7 @@ def train_with_validation(
         except Exception as e:
             print(f"Warning: Failed to initialize DeepSpeed distributed: {e}")
     
-    model.to(device)
+    # model.to(device)
     
     opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.05)
     ds_engine = None

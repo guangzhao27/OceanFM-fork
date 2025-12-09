@@ -2,8 +2,8 @@ from typing import Dict, Tuple, List, Optional
 from aurora import Batch, Metadata
 import torch
 from datetime import datetime, timedelta, timezone
-from torch.utils.data import Dataset, DataLoader
-from .dataset import XarrayNextStep, MultiXarrayNextStep, open_xarray
+from torch.utils.data import Dataset, DataLoader, Subset
+from .dataset import XarrayNextStep, MultiXarrayNextStep, open_xarray, XarrayNextStepFromPath
 from configs.xarray_config import XarrayConfig
 import xarray as xr
 
@@ -72,8 +72,11 @@ def build_loader_from_xarray(
         dataset = MultiXarrayNextStep(
             file_paths,
             cfg,
-            external_stats_2d=external_stats_2d,
-            external_stats_3d=external_stats_3d,
+            external_stats_path=cfg.external_stats_path,
+            ocean_mask_2d_path=cfg.ocean_mask_2d_path,
+            ocean_mask_3d_path=cfg.ocean_mask_3d_path,
+            normalise_inputs=True,
+            normalise_targets=True,
         )
     
     return DataLoader(dataset,
@@ -82,6 +85,59 @@ def build_loader_from_xarray(
                       num_workers=num_workers,
                       pin_memory=True,
                       collate_fn=collate_xarray_aurora)
+
+def build_train_val_test_dataloaders(
+    file_paths, 
+    cfg, 
+    external_stats_path: str, 
+    ocean_mask_2d_path: str,
+    ocean_mask_3d_path: str,
+    batch_size: int = 4,
+    num_workers: int = 4,
+) -> Dict[str, DataLoader]:
+    full_ds = MultiXarrayNextStep(
+        file_paths,
+        cfg,
+        external_stats_path=external_stats_path,
+        ocean_mask_2d_path=ocean_mask_2d_path,
+        ocean_mask_3d_path=ocean_mask_3d_path,
+    )
+    train_ds = Subset(full_ds, full_ds.get_split("train"))
+    val_ds   = Subset(full_ds, full_ds.get_split("val"))
+    test_ds  = Subset(full_ds, full_ds.get_split("test"))
+    
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=True,
+        collate_fn=collate_xarray_aurora
+    )
+    
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=True,
+        collate_fn=collate_xarray_aurora
+    )
+
+    test_loader = DataLoader(
+        test_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=True,
+        collate_fn=collate_xarray_aurora
+    )
+    
+    return {
+        'train': train_loader,
+        'val': val_loader,
+        'test': test_loader
+    }
 
 def build_toy_train_test_dataloaders(
     path: Optional[str] = None,
@@ -113,8 +169,8 @@ def build_toy_train_test_dataloaders(
     Returns:
         Dictionary containing 'train', 'val', and 'test' DataLoaders
     """
-    assert path is not None, "Either path or file_paths must be provided."
-    assert abs(train_ratio + val_ratio + test_ratio - 1.0) < 1e-6, "Ratios must sum to 1.0"
+    # assert path is not None, "Either path or file_paths must be provided."
+    # assert abs(train_ratio + val_ratio + test_ratio - 1.0) < 1e-6, "Ratios must sum to 1.0"
     
     # Load the full dataset
     ds = open_xarray(path, decode_times=False, lat_ascending=False)

@@ -19,7 +19,7 @@ import wandb
 import torch
 import os
 
-def aurora_stats_update(var_2d_dict, var_3d_dict, levels):
+def aurora_stats_update(var_2d_dict, var_3d_dict, static_dict, levels):
     for v in var_2d_dict:
         locations[v] = var_2d_dict[v]['mean']
         scales[v] = var_2d_dict[v]['std']
@@ -27,8 +27,9 @@ def aurora_stats_update(var_2d_dict, var_3d_dict, levels):
         for i, l in enumerate(levels):
             locations[f'{v}_{l}'] = var_3d_dict[v]['mean'][i]
             scales[f'{v}_{l}'] = var_3d_dict[v]['std'][i]
-    locations['sea_mask'] = 0.0
-    scales['sea_mask'] = 1.0
+    for v in static_dict:
+        locations[v] = static_dict[v]['mean']
+        scales[v] = static_dict[v]['std']
     return
 
 def dummy_var_stats(cfg):
@@ -39,16 +40,20 @@ def dummy_var_stats(cfg):
     level_num = len(levels)
     external_stats_2d = {}
     external_stats_3d = {}
+    static_stats = {}
     for var in cfg.var_2d_names:
         external_stats_2d[var] = {"mean": 0.0, "std": 1.0}
     for var in cfg.var_3d_names:
         mean = np.zeros((level_num,),)
         std = np.ones((level_num,),)
         external_stats_3d[var] = {"mean": mean, "std": std}
+    for var in cfg.static_names:
+        static_stats[var] = {"mean": 0.0, "std": 1.0}
         
-    
-    aurora_stats_update(external_stats_2d, external_stats_3d, levels)
-    
+
+
+    aurora_stats_update(external_stats_2d, external_stats_3d, static_stats, levels)
+
     return external_stats_2d, external_stats_3d
 
 

@@ -25,7 +25,7 @@ def is_rank_zero():
         return True
     return dist.get_rank() == 0
 
-def aurora_stats_update(var_2d_dict, var_3d_dict, levels):
+def aurora_stats_update(var_2d_dict, var_3d_dict, static_dict, levels):
     for v in var_2d_dict:
         locations[v] = var_2d_dict[v]['mean']
         scales[v] = var_2d_dict[v]['std']
@@ -33,8 +33,9 @@ def aurora_stats_update(var_2d_dict, var_3d_dict, levels):
         for i, l in enumerate(levels):
             locations[f'{v}_{l}'] = var_3d_dict[v]['mean'][i]
             scales[f'{v}_{l}'] = var_3d_dict[v]['std'][i]
-    locations['sea_mask'] = 0.0
-    scales['sea_mask'] = 1.0
+    for v in static_dict:
+        locations[v] = static_dict[v]['mean']
+        scales[v] = static_dict[v]['std']
     return
 
 def dummy_var_stats(cfg):
@@ -45,33 +46,33 @@ def dummy_var_stats(cfg):
     level_num = len(levels)
     external_stats_2d = {}
     external_stats_3d = {}
+    static_stats = {}
     for var in cfg.var_2d_names:
         external_stats_2d[var] = {"mean": 0.0, "std": 1.0}
     for var in cfg.var_3d_names:
         mean = np.zeros((level_num,),)
         std = np.ones((level_num,),)
         external_stats_3d[var] = {"mean": mean, "std": std}
+    for var in cfg.static_names:
+        static_stats[var] = {"mean": 0.0, "std": 1.0}
         
-    
-    aurora_stats_update(external_stats_2d, external_stats_3d, levels)
-    
+
+
+    aurora_stats_update(external_stats_2d, external_stats_3d, static_stats, levels)
+
     return external_stats_2d, external_stats_3d
 
 
 
 @hydra.main(version_base=None, config_path="../configs", config_name="deepspeed_config")
 def main(cfg: DictConfig):
-    # Hydra changes working directory, so get the original directory
-    print(f"Current working directory: {os.getcwd()}")
-    
     # cfg is a DictConfig with sections `xarray` and `aurora_model`
+    print(f"Current working directory: {os.getcwd()}")
     xcfg = cfg.xarray
     model_cfg = cfg.aurora_model
     train_cfg = cfg.training
 
-
     data_path = '/pscratch/sd/g/gzhao27/OFM/data/combined_ncar_cesm2_omip2_Omon_gr_v20190802_006201-012212.nc'
-    print(f"Using data path: {data_path}")
 
     external_stats_2d, external_stats_3d = dummy_var_stats(xcfg)
     

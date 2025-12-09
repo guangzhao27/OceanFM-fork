@@ -4,7 +4,7 @@ hydra:
 xarray:
   var_2d_names: ['tos', 'sos', 'zos', 'uas', 'vas', 'sithick', 'siconc']
   var_3d_names: ['thetao', 'so', 'uo', 'vo']
-  static_names: ['sea_mask']
+  static_names: ['ocean_mask_2d']
   history: 2
   horizon: 1
   step: 1
@@ -42,7 +42,7 @@ training:
     enabled: true
     config:
       # Settings matching run_big_toy.sh exactly
-      train_batch_size: 4  # Matches command line setting
+      train_micro_batch_size_per_gpu: 1  # Matches command line setting
       gradient_accumulation_steps: 1  # Matches command line setting
       gradient_clipping: 1.0
       wall_clock_breakdown: false

@@ -29,7 +29,17 @@ echo "Config: configs/deepspeed_config.yaml"
 echo "========================================"
 
 # Run with DeepSpeed launcher
-srun deepspeed scripts/ds_toy_train.py
+# deepspeed scripts/ds_toy_train.py
+
+export MASTER_ADDR=$(scontrol show hostnames "$SLURM_NODELIST" | head -n 1)
+export MASTER_PORT=29500
+
+srun --ntasks=2 --ntasks-per-node=1 bash -c 'torchrun --nnodes=2 --nproc_per_node=4 --rdzv_backend=c10d --rdzv_endpoint=$MASTER_ADDR:29500 scripts/ds_toy_train.py'
+
+# srun --qos=regular --time=0:30:00 --nodes=1 --ntasks-per-node=1 --gpus-per-node=4 bash -c '
+#   torchrun --nnodes=1 --nproc_per_node=4 --rdzv_backend=c10d --rdzv_endpoint=$MASTER_ADDR:29500 \
+#     scripts/ds_toy_train.py
+# '
 
 echo "========================================"
 echo "Training completed"

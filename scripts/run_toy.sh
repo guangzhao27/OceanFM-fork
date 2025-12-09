@@ -11,4 +11,4 @@ cd /pscratch/sd/g/gzhao27/OFM
 source ~/anaconda3/etc/profile.d/conda.sh
 conda activate OFM
 
-python -u /pscratch/sd/g/gzhao27/OFM/scripts/toy_train.py xarray.history=5 aurora_model.max_history_size=5 wandb.name=toy_run_history5
+python -u /pscratch/sd/g/gzhao27/OFM/scripts/toy_train.py xarray.history=2 aurora_model.max_history_size=2 wandb.name=toy_run_history2
