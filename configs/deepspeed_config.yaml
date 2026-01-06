@@ -5,6 +5,13 @@ xarray:
   var_2d_names: ['tos', 'sos', 'zos', 'uas', 'vas', 'sithick', 'siconc']
   var_3d_names: ['thetao', 'so', 'uo', 'vo']
   static_names: ['ocean_mask_2d']
+  ocean_mask_2d_path: "/pscratch/sd/g/gzhao27/OFM/data/sos_mask_time0.nc"
+  ocean_mask_3d_path: "/pscratch/sd/g/gzhao27/OFM/data/so_mask_time0.nc"
+  external_stats_path: "/pscratch/sd/g/gzhao27/OFM/data/summary_statistics.nc"
+  train_frac: 0.03
+  val_frac: 0.2
+  normalise_inputs: true
+  normalise_targets: true
   history: 2
   horizon: 1
   step: 1
@@ -17,39 +24,83 @@ xarray:
   samples_per_epoch: 1000
 
 aurora_model:
-  encoder_depths: [4, 8, 4]
-  decoder_depths: [4, 8, 4]
-  encoder_num_heads: [6, 12, 24]
-  decoder_num_heads: [24, 12, 6]
-  latent_levels: 4
-  patch_size: 4
-  embed_dim: 384
-  num_heads: 16
-  bf_16_mode: false
-  stabilise_time_agg: false
-  max_history_size: 2
+  stage: M
+  # encoder_depths: [2, 4, 2]
+  # decoder_depths: [2, 4, 2]
+  # encoder_num_heads: [4, 8, 16]
+  # decoder_num_heads: [16, 8, 4]
+  # latent_levels: 4
+  # patch_size: 4
+  # embed_dim: 256
+  # num_heads: 8
+  # bf_16_mode: false
+  # stabilise_time_agg: false
+  # max_history_size: 2
+
+# Model stage configurations: S (Small), M (Medium), L (Large)
+model_stages:
+  S:
+    encoder_depths: [2, 4, 2]
+    decoder_depths: [2, 4, 2]
+    encoder_num_heads: [4, 8, 16]
+    decoder_num_heads: [16, 8, 4]
+    latent_levels: 4
+    patch_size: 4
+    embed_dim: 256
+    num_heads: 8
+    bf_16_mode: false
+    stabilise_time_agg: false
+    max_history_size: 2
+  
+  M:
+    encoder_depths: [4, 8, 4]
+    decoder_depths: [4, 8, 4]
+    encoder_num_heads: [6, 12, 24]
+    decoder_num_heads: [24, 12, 6]
+    latent_levels: 4
+    patch_size: 4
+    embed_dim: 384
+    num_heads: 16
+    bf_16_mode: false
+    stabilise_time_agg: false
+    max_history_size: 2
+  
+  L:
+    encoder_depths: [6, 8, 10]
+    decoder_depths: [10, 8, 6]
+    encoder_num_heads: [8, 16, 32]
+    decoder_num_heads: [32, 16, 8]
+    latent_levels: 4
+    patch_size: 4
+    embed_dim: 512
+    num_heads: 16
+    bf_16_mode: false
+    stabilise_time_agg: false
+    max_history_size: 2
 
 training:
-  steps: 10
+  epochs: 20
   val_every: 5
   lr: 3e-4
   clip_grad: 1.0
-  batch_size: 1  # Micro batch size per GPU (matches run_big_toy.sh)
-  num_workers: 1
+  batch_size: 2  # Micro batch size per GPU (matches run_big_toy.sh)
+  num_workers: 0
   use_bf16: true
   use_small_model: false  # Use full Aurora model
   deepspeed:
     enabled: true
     config:
       # Settings matching run_big_toy.sh exactly
+      # train_batch_size: 8
       train_micro_batch_size_per_gpu: 1  # Matches command line setting
       gradient_accumulation_steps: 1  # Matches command line setting
       gradient_clipping: 1.0
       wall_clock_breakdown: false
       # ZeRO optimization for memory efficiency
+      bf16:
+        enabled: false
       zero_optimization:
         stage: 2  # Stage 2: partition optimizer states + gradients
-        
         # Stage 2 optimizations
         allgather_partitions: true
         allgather_bucket_size: 2e8
@@ -57,19 +108,17 @@ training:
         reduce_scatter: true
         reduce_bucket_size: 2e8
         contiguous_gradients: false
-        
         # Round robin gradient partitioning (better load balancing)
         round_robin_gradients: true
-      
       # Allow untested optimizer (AdamW)
       zero_allow_untested_optimizer: true
-      
+
       # Performance monitoring (disable in production for speed)
-      
-      
+
+
       # Communication backend
       # dist_backend: nccl  # Use NCCL for NVIDIA GPUs
-      
+
       # Logging
       steps_per_print: 10
       dump_state: false

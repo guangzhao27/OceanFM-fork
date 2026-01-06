@@ -72,9 +72,8 @@ def main(cfg: DictConfig):
     
     loaders = build_toy_train_test_dataloaders(
         path=data_path,
-        cfg=xcfg,
-        batch_size=train_cfg.batch_size,
-        num_workers=train_cfg.num_workers,
+        xcfg=xcfg,
+        train_cfg=train_cfg,
         external_stats_2d=external_stats_2d,
         external_stats_3d=external_stats_3d,
     )
@@ -104,7 +103,7 @@ def main(cfg: DictConfig):
         train_loader=train_loader,
         val_loader=val_loader,
         model=model,
-        steps=train_cfg.steps,
+        epochs=train_cfg.epochs,
         val_every=train_cfg.val_every,
         lr=train_cfg.lr,
         clip_grad=train_cfg.clip_grad,

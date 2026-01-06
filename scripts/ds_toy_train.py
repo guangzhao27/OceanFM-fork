@@ -4,6 +4,7 @@ from pathlib import Path
 repo_root = Path(__file__).resolve().parent.parent
 print("Adding repo root to sys.path:", repo_root)
 sys.path.append(str(repo_root))
+import deepspeed
 
 # removed hydra import; use OmegaConf to load yaml directly
 from omegaconf import OmegaConf, DictConfig
@@ -69,18 +70,19 @@ def main(cfg: DictConfig):
     # cfg is a DictConfig with sections `xarray` and `aurora_model`
     print(f"Current working directory: {os.getcwd()}")
     xcfg = cfg.xarray
-    model_cfg = cfg.aurora_model
+    model_cfg = cfg.model_stages[cfg.aurora_model.stage]
     train_cfg = cfg.training
 
     data_path = '/pscratch/sd/g/gzhao27/OFM/data/combined_ncar_cesm2_omip2_Omon_gr_v20190802_006201-012212.nc'
 
     external_stats_2d, external_stats_3d = dummy_var_stats(xcfg)
     
+    deepspeed.init_distributed()
     loaders = build_toy_train_test_dataloaders(
         path=data_path,
-        cfg=xcfg,
+        xcfg=xcfg,
+        train_cfg=train_cfg,
         batch_size=train_cfg.batch_size,
-        num_workers=train_cfg.num_workers,
         external_stats_2d=external_stats_2d,
         external_stats_3d=external_stats_3d,
     )
@@ -109,7 +111,7 @@ def main(cfg: DictConfig):
         train_loader=train_loader,
         val_loader=val_loader,
         model=model,
-        steps=train_cfg.steps,
+        epochs=train_cfg.epochs,
         val_every=train_cfg.val_every,
         lr=train_cfg.lr,
         clip_grad=train_cfg.clip_grad,

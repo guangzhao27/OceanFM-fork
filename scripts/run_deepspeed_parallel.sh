@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --qos=regular
-#SBATCH --time=1:00:00
+#SBATCH --time=4:00:00
 #SBATCH --nodes=8
 #SBATCH --ntasks-per-node=4
 #SBATCH --constraint=gpu
@@ -34,7 +34,26 @@ echo "========================================"
 export MASTER_ADDR=$(scontrol show hostnames "$SLURM_NODELIST" | head -n 1)
 export MASTER_PORT=29500
 
-srun --ntasks=2 --ntasks-per-node=1 bash -c 'torchrun --nnodes=2 --nproc_per_node=4 --rdzv_backend=c10d --rdzv_endpoint=$MASTER_ADDR:29500 scripts/ds_toy_train.py'
+echo "MASTER_ADDR = $MASTER_ADDR"
+echo "MASTER_PORT = $MASTER_PORT"
+
+srun --ntasks=$NUM_NODES \
+     --ntasks-per-node=1 \
+     torchrun \
+         --nnodes=$NUM_NODES \
+         --nproc_per_node=4 \
+         --rdzv_backend=c10d \
+         --rdzv_endpoint=$MASTER_ADDR:$MASTER_PORT \
+         scripts/ds_multi_file_train.py
+
+
+# srun --ntasks=8 \
+#      --ntasks-per-node=4 \
+#      deepspeed \
+#         --num_nodes=2 \
+#         --num_gpus=4 \
+#         scripts/ds_toy_train.py
+# srun --ntasks=$NUM_NODES --ntasks-per-node=4 bash -c 'torchrun --nnodes=$NUM_NODES --nproc_per_node=4 --rdzv_backend=c10d --rdzv_endpoint=$MASTER_ADDR:29500 scripts/ds_toy_train.py'
 
 # srun --qos=regular --time=0:30:00 --nodes=1 --ntasks-per-node=1 --gpus-per-node=4 bash -c '
 #   torchrun --nnodes=1 --nproc_per_node=4 --rdzv_backend=c10d --rdzv_endpoint=$MASTER_ADDR:29500 \

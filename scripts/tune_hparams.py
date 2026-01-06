@@ -82,9 +82,8 @@ def build_data(cfg: DictConfig, batch_size: int, num_workers: int):
     external_stats_2d, external_stats_3d = dummy_var_stats(xcfg)
     loaders = build_toy_train_test_dataloaders(
         path=data_path,
-        cfg=xcfg,
-        batch_size=batch_size,
-        num_workers=num_workers,
+        xcfg=xcfg,
+        train_cfg=cfg.training,
         external_stats_2d=external_stats_2d,
         external_stats_3d=external_stats_3d,
     )
@@ -124,7 +123,7 @@ def objective_builder(cfg: DictConfig):
             train_loader=train_loader,
             val_loader=val_loader,
             model=model,
-            steps=steps,
+            epochs=steps,
             val_every=val_every,
             lr=lr,
             clip_grad=clip_grad,

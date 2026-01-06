@@ -24,7 +24,6 @@ def mse_ignore_nan(pred: torch.Tensor, tgt: torch.Tensor, dim=None):
     
     if torch.any(~torch.isfinite(pred[mask])):
         #number of pred is NaN or Inf
-        print(pred)
         raise ValueError("pred contains NaNs or Infs where tgt is valid.")
     # avoid NaNs from pred (optional but safer)
     
@@ -35,8 +34,9 @@ def mse_ignore_nan(pred: torch.Tensor, tgt: torch.Tensor, dim=None):
     
     # diff2 = (pred - tgt) ** 2
     # diff2 = diff2.masked_fill(~mask, 0.0)
-
-    denom = mask.sum(dim=dim).clamp_min(1)
+    denom = mask.sum(dim=dim)
+    assert denom[0].item() > 0
+    # denom = mask.sum(dim=dim).clamp_min(1)
     return diff2.sum(dim=dim) / denom
 
 def next_step_loss(pred: Batch, tgt: Batch,) -> torch.Tensor:
@@ -74,7 +74,8 @@ def rel_mse_ignore_nan(pred: torch.Tensor, tgt: torch.Tensor, dim=None):
 
     # Denominator = count of valid entries
     denom = mask.sum(dim=dim)
-    assert denom>0
+    if torch.any(denom == 0):
+        raise ValueError("No valid (finite) target entries found.")
 
     # MSE ignoring invalid target positions
     diff2 = (pred - tgt).pow(2).masked_fill(~mask, 0.0)
@@ -89,7 +90,6 @@ def rel_mse_ignore_nan(pred: torch.Tensor, tgt: torch.Tensor, dim=None):
 
 def next_step_metrics(pred: Batch, tgt: Batch,) -> dict:
     metrics = {}
-
     # Surface variables
     for name, p in pred.surf_vars.items():
         t = tgt.surf_vars[name]

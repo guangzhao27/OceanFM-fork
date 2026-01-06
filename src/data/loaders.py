@@ -6,6 +6,8 @@ from torch.utils.data import Dataset, DataLoader, Subset
 from .dataset import XarrayNextStep, MultiXarrayNextStep, open_xarray, XarrayNextStepFromPath
 from configs.xarray_config import XarrayConfig
 import xarray as xr
+from torch.utils.data.distributed import DistributedSampler
+import torch.distributed as dist
 
 def collate_xarray_aurora(batch: List[Tuple[dict, dict]]) -> Tuple[Batch, Batch]:
     def stack_side(side_dicts: List[dict]) -> Batch:
@@ -48,129 +50,15 @@ def collate_xarray_aurora(batch: List[Tuple[dict, dict]]) -> Tuple[Batch, Batch]
     tgts = [b[1] for b in batch]
     return stack_side(ins), stack_side(tgts)
 
-# --------- Usage example ---------
-
-def build_loader_from_xarray(
-    path: str,
-    cfg: XarrayConfig = XarrayConfig(),
-    file_paths: Optional[List[str]] = None, 
-    batch_size: int = 4,
-    num_workers: int = 4,
-    external_stats_2d: Optional[Dict[str, Tuple[float, float]]] = None,
-    external_stats_3d: Optional[Dict[str, Tuple[float, float]]] = None,
-) -> DataLoader:
-    assert path is not None or file_paths is not None, "Either path or file_paths must be provided."
-    if path:
-        ds = open_xarray(path, decode_times=False, lat_ascending=False)  # ensure lat is descending
-        dataset = XarrayNextStep(
-            ds, 
-            cfg, 
-            external_stats_2d=external_stats_2d, 
-            external_stats_3d=external_stats_3d,
-            )
-    else:
-        dataset = MultiXarrayNextStep(
-            file_paths,
-            cfg,
-            external_stats_path=cfg.external_stats_path,
-            ocean_mask_2d_path=cfg.ocean_mask_2d_path,
-            ocean_mask_3d_path=cfg.ocean_mask_3d_path,
-            normalise_inputs=True,
-            normalise_targets=True,
-        )
-    
-    return DataLoader(dataset,
-                      batch_size=batch_size,
-                      shuffle=True,
-                      num_workers=num_workers,
-                      pin_memory=True,
-                      collate_fn=collate_xarray_aurora)
-
-def build_train_val_test_dataloaders(
-    file_paths, 
-    cfg, 
-    external_stats_path: str, 
-    ocean_mask_2d_path: str,
-    ocean_mask_3d_path: str,
-    batch_size: int = 4,
-    num_workers: int = 4,
-) -> Dict[str, DataLoader]:
-    full_ds = MultiXarrayNextStep(
-        file_paths,
-        cfg,
-        external_stats_path=external_stats_path,
-        ocean_mask_2d_path=ocean_mask_2d_path,
-        ocean_mask_3d_path=ocean_mask_3d_path,
-    )
-    train_ds = Subset(full_ds, full_ds.get_split("train"))
-    val_ds   = Subset(full_ds, full_ds.get_split("val"))
-    test_ds  = Subset(full_ds, full_ds.get_split("test"))
-    
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=num_workers,
-        pin_memory=True,
-        collate_fn=collate_xarray_aurora
-    )
-    
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=True,
-        collate_fn=collate_xarray_aurora
-    )
-
-    test_loader = DataLoader(
-        test_ds,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=True,
-        collate_fn=collate_xarray_aurora
-    )
-    
-    return {
-        'train': train_loader,
-        'val': val_loader,
-        'test': test_loader
-    }
-
-def build_toy_train_test_dataloaders(
+# --------- split dataset ---------
+def build_train_val_test_from_xarray(
     path: Optional[str] = None,
-    cfg: XarrayConfig = XarrayConfig(),
-    batch_size: int = 4,
-    num_workers: int = 4,
-    train_ratio: float = 0.1,
+    xcfg: XarrayConfig = XarrayConfig(),
+    train_ratio: float = 0.03,
     val_ratio: float = 0.15,
-    test_ratio: float = 0.75,
     external_stats_2d: Optional[Dict[str, Tuple[float, float]]] = None,
     external_stats_3d: Optional[Dict[str, Tuple[float, float]]] = None,
-) -> Dict[str, DataLoader]:
-    """
-    Build DataLoaders for train, validation, and test sets by splitting
-    a single dataset into three continuous time chunks.
-    
-    Args:
-        path: Path to xarray file
-        file_paths: List of paths for multi-file dataset
-        cfg: XarrayConfig instance
-        batch_size: Batch size for all loaders
-        num_workers: Number of workers for all loaders
-        train_ratio: Ratio of data for training (default: 0.7)
-        val_ratio: Ratio of data for validation (default: 0.15)
-        test_ratio: Ratio of data for testing (default: 0.15)
-        external_stats_2d: External statistics for 2D variables
-        external_stats_3d: External statistics for 3D variables
-    
-    Returns:
-        Dictionary containing 'train', 'val', and 'test' DataLoaders
-    """
-    # assert path is not None, "Either path or file_paths must be provided."
-    # assert abs(train_ratio + val_ratio + test_ratio - 1.0) < 1e-6, "Ratios must sum to 1.0"
+) -> Dict[str, Dataset]:
     
     # Load the full dataset
     ds = open_xarray(path, decode_times=False, lat_ascending=False)
@@ -195,55 +83,308 @@ def build_toy_train_test_dataloaders(
     # Create datasets
     train_dataset = XarrayNextStep(
         train_ds,
-        cfg,
+        xcfg,
         external_stats_2d=external_stats_2d,
         external_stats_3d=external_stats_3d,
     )
     
     val_dataset = XarrayNextStep(
         val_ds,
-        cfg,
+        xcfg,
         external_stats_2d=external_stats_2d,
         external_stats_3d=external_stats_3d,
     )
     
     test_dataset = XarrayNextStep(
         test_ds,
-        cfg,
+        xcfg,
         external_stats_2d=external_stats_2d,
         external_stats_3d=external_stats_3d,
     )
     
-    # Create DataLoaders
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=True,  # Shuffle training data
-        num_workers=num_workers,
-        pin_memory=True,
-        collate_fn=collate_xarray_aurora
+    return {
+        'train': train_dataset,
+        'val': val_dataset, 
+        'test': test_dataset
+    }
+
+
+def build_train_val_test_from_filepaths(
+    file_paths: List[str],
+    xcfg: XarrayConfig,
+    external_stats_path: str,
+    ocean_mask_2d_path: str,
+    ocean_mask_3d_path: str,
+) -> Dict[str, Dataset]:
+    full_ds = MultiXarrayNextStep(
+        file_paths,
+        xcfg,
+        external_stats_path=external_stats_path,
+        ocean_mask_2d_path=ocean_mask_2d_path,
+        ocean_mask_3d_path=ocean_mask_3d_path,
     )
+    train_ds = Subset(full_ds, full_ds.get_split("train"))
+    val_ds   = Subset(full_ds, full_ds.get_split("val"))
+    test_ds  = Subset(full_ds, full_ds.get_split("test"))
     
-    val_loader = DataLoader(
-        val_dataset,
+    return {
+        'train': train_ds,
+        'val': val_ds, 
+        'test': test_ds
+    }
+# --------- build loaders ---------
+
+def parallel_loader(dataset, batch_size: int, num_workers: int, shuffle: bool) -> DataLoader:
+    sampler = DistributedSampler(
+        dataset,
+        num_replicas=dist.get_world_size(),
+        rank=dist.get_rank(),
+        shuffle=shuffle,
+    )
+    return DataLoader(
+        dataset,
         batch_size=batch_size,
-        shuffle=False,  # Don't shuffle validation
+        sampler=sampler,
+        shuffle=None,
         num_workers=num_workers,
         pin_memory=True,
         collate_fn=collate_xarray_aurora
     )
+
+# --------- build loaders ---------
+
+def build_loader_from_xarray(
+    path: str,
+    xcfg: XarrayConfig = XarrayConfig(),
+    file_paths: Optional[List[str]] = None, 
+    batch_size: int = 4,
+    num_workers: int = 4,
+    external_stats_2d: Optional[Dict[str, Tuple[float, float]]] = None,
+    external_stats_3d: Optional[Dict[str, Tuple[float, float]]] = None,
+) -> DataLoader:
+    assert path is not None or file_paths is not None, "Either path or file_paths must be provided."
+    if path:
+        ds = open_xarray(path, decode_times=False, lat_ascending=False)  # ensure lat is descending
+        dataset = XarrayNextStep(
+            ds, 
+            xcfg, 
+            external_stats_2d=external_stats_2d, 
+            external_stats_3d=external_stats_3d,
+            )
+    else:
+        dataset = MultiXarrayNextStep(
+            file_paths,
+            xcfg,
+            external_stats_path=xcfg.external_stats_path,
+            ocean_mask_2d_path=xcfg.ocean_mask_2d_path,
+            ocean_mask_3d_path=xcfg.ocean_mask_3d_path,
+            normalise_inputs=True,
+            normalise_targets=True,
+        )
     
-    test_loader = DataLoader(
-        test_dataset,
-        batch_size=batch_size,
-        shuffle=False,  # Don't shuffle test
-        num_workers=num_workers,
-        pin_memory=True,
-        collate_fn=collate_xarray_aurora
+    return DataLoader(dataset,
+                      batch_size=batch_size,
+                      shuffle=True,
+                      num_workers=num_workers,
+                      pin_memory=True,
+                      collate_fn=collate_xarray_aurora)
+
+def build_train_val_test_dataloaders(
+    file_paths, 
+    xcfg, 
+    train_cfg,
+    external_stats_path: str, 
+    ocean_mask_2d_path: str,
+    ocean_mask_3d_path: str,
+    batch_size: int = 4,
+    num_workers: int = 4,
+) -> Dict[str, DataLoader]:
+    
+    datasets = build_train_val_test_from_filepaths(
+        file_paths,
+        xcfg,
+        external_stats_path=external_stats_path,
+        ocean_mask_2d_path=ocean_mask_2d_path,
+        ocean_mask_3d_path=ocean_mask_3d_path,
     )
+    train_dataset = datasets["train"]
+    val_dataset = datasets["val"]
+    test_dataset = datasets["test"] 
+
+    num_workers = train_cfg.num_workers
+    if train_cfg.deepspeed.enabled:
+        batch_size = max(1, batch_size // dist.get_world_size())
+        
+        train_loader = parallel_loader(
+            train_dataset,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            shuffle=True
+        )
+        val_loader = parallel_loader(
+            val_dataset,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            shuffle=False
+        )
+        test_loader = parallel_loader(
+            test_dataset,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            shuffle=False
+        )
+    else:
+        raise NotImplementedError("Non-DeepSpeed training not implemented in this function.")
+    # full_ds = MultiXarrayNextStep(
+    #     file_paths,
+    #     xcfg,
+    #     external_stats_path=external_stats_path,
+    #     ocean_mask_2d_path=ocean_mask_2d_path,
+    #     ocean_mask_3d_path=ocean_mask_3d_path,
+    # )
+    # train_ds = Subset(full_ds, full_ds.get_split("train"))
+    # val_ds   = Subset(full_ds, full_ds.get_split("val"))
+    # test_ds  = Subset(full_ds, full_ds.get_split("test"))
+    
+    # train_loader = DataLoader(
+    #     train_ds,
+    #     batch_size=batch_size,
+    #     shuffle=True,
+    #     num_workers=num_workers,
+    #     pin_memory=True,
+    #     collate_fn=collate_xarray_aurora
+    # )
+    
+    # val_loader = DataLoader(
+    #     val_ds,
+    #     batch_size=batch_size,
+    #     shuffle=False,
+    #     num_workers=num_workers,
+    #     pin_memory=True,
+    #     collate_fn=collate_xarray_aurora
+    # )
+
+    # test_loader = DataLoader(
+    #     test_ds,
+    #     batch_size=batch_size,
+    #     shuffle=False,
+    #     num_workers=num_workers,
+    #     pin_memory=True,
+    #     collate_fn=collate_xarray_aurora
+    # )
     
     return {
         'train': train_loader,
         'val': val_loader,
         'test': test_loader
+    }
+
+def build_toy_train_test_dataloaders(
+    path: Optional[str] = None,
+    xcfg: XarrayConfig = XarrayConfig(),
+    train_cfg: Optional[dict] = None,
+    batch_size: int = 4,
+    train_ratio: float = 0.03,
+    val_ratio: float = 0.15,
+    test_ratio: float = 0.82,
+    external_stats_2d: Optional[Dict[str, Tuple[float, float]]] = None,
+    external_stats_3d: Optional[Dict[str, Tuple[float, float]]] = None,
+) -> Dict[str, DataLoader]:
+    """
+    Build DataLoaders for train, validation, and test sets by splitting
+    a single dataset into three continuous time chunks using build_train_val_test_from_xarray.
+    """
+    datasets = build_train_val_test_from_xarray(
+        path=path,
+        xcfg=xcfg,
+        train_ratio=train_ratio,
+        val_ratio=val_ratio,
+        external_stats_2d=external_stats_2d,
+        external_stats_3d=external_stats_3d,
+    )
+    train_dataset = datasets["train"]
+    val_dataset = datasets["val"]
+    test_dataset = datasets["test"]
+
+    # Optional DistributedSampler for training if distributed is initialized
+    # sampler = None
+    # if dist.is_available() and dist.is_initialized():
+    
+    num_workers = train_cfg.num_workers
+    
+    if train_cfg.deepspeed.enabled:
+        batch_size = max(1, batch_size // dist.get_world_size())
+        train_loader = parallel_loader(
+            train_dataset,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            shuffle=True
+        )
+        val_loader = parallel_loader(
+            val_dataset,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            shuffle=False
+        )
+        test_loader = parallel_loader(
+            test_dataset,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            shuffle=False
+        )
+    else:
+        raise NotImplementedError("Non-DeepSpeed training not implemented in this function.")
+        
+    #     train_sampler = DistributedSampler(
+    #         train_dataset,
+    #         num_replicas=dist.get_world_size(),
+    #         rank=dist.get_rank(),
+    #         shuffle=True,
+    #     )
+    #     val_sampler = DistributedSampler(
+    #         val_dataset, 
+    #         shuffle=False,
+    #         )
+    #     test_sampler = DistributedSampler(
+    #         test_dataset,
+    #         shuffle=False,
+    #         )
+    #     batch_size = train_cfg.batch_size // dist.get_world_size()
+    # else:
+    #     raise NotImplementedError("Non-DeepSpeed training not implemented in this function.")
+
+    # train_loader = DataLoader(
+    #     train_dataset,
+    #     batch_size=batch_size,
+    #     sampler=train_sampler,
+    #     shuffle=None,
+    #     num_workers=num_workers,
+    #     pin_memory=True,
+    #     collate_fn=collate_xarray_aurora,
+    # )
+
+    # val_loader = DataLoader(
+    #     val_dataset,
+    #     batch_size=batch_size,
+    #     sampler=val_sampler,
+    #     shuffle=None,
+    #     num_workers=num_workers,
+    #     pin_memory=True,
+    #     collate_fn=collate_xarray_aurora,
+    # )
+
+    # test_loader = DataLoader(
+    #     test_dataset,
+    #     batch_size=batch_size,
+    #     sampler=test_sampler,
+    #     shuffle=None,
+    #     num_workers=num_workers,
+    #     pin_memory=True,
+    #     collate_fn=collate_xarray_aurora,
+    # )
+
+    return {
+        "train": train_loader,
+        "val": val_loader,
+        "test": test_loader,
     }

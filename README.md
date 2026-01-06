@@ -5,6 +5,21 @@ The first Ocean Foundation Model with CMIP6
 
 # DeepSpeed Command
 
+Single node run: deepspeed scripts/ds_toy_train.py
+Multiple node run: 
+
+```srun --ntasks=$NUM_NODES \
+     --ntasks-per-node=1 \
+     torchrun \
+         --nnodes=$NUM_NODES \
+         --nproc_per_node=4 \
+         --rdzv_backend=c10d \
+         --rdzv_endpoint=$MASTER_ADDR:$MASTER_PORT \
+         scripts/ds_multi_file_train.py
+```
+
+their loaded datasets are matched per iteration
+
 Deepspeed parallel training:    
 `srun deepspeed train.py`    
 or check `./scripts/run_deepspeed_parallel.sh`
@@ -79,3 +94,16 @@ thetao_Omon_ACCESS-OM2-025_omip2_r1i1p1f1_180x360_000101-036612
   Output: Omon_CESM2_omip1_r2i1p1f1_180x360_000101-037212.nc
   ⚠ WARNING: Corresponding thetao file not found, skipping...
 ## 
+
+
+46336117 runs with original 
+srun --ntasks=8 --ntasks-per-node=4 \
+bash -c "torchrun \
+  --nnodes=8 \
+  --nproc_per_node=4 \
+  --rdzv_backend=c10d \
+  --rdzv_endpoint=$MASTER_ADDR:29500 \
+  scripts/ds_toy_train.py"
+
+
+  changed file /pscratch/sd/g/gzhao27/conda/OFM/lib/python3.10/site-packages/aurora/batch.py for bf16 training

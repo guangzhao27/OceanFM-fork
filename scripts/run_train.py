@@ -69,7 +69,7 @@ def main(cfg: DictConfig):
     train_loader = build_loader_from_xarray(
         path=None,
         file_paths=file_paths,
-        cfg=xcfg,
+        xcfg=xcfg,
         batch_size=2,
         num_workers=1,
         external_stats_2d=external_stats_2d,
