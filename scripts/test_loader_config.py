@@ -93,7 +93,7 @@ def main(cfg: DictConfig):
     loaders = build_train_val_test_dataloaders(
         file_paths=data_paths,
         xcfg=xcfg,
-        train_cfg=train_cfg,
+        use_deepspeed=train_cfg.deepspeed.enabled,
         external_stats_path=xcfg.external_stats_path,
         ocean_mask_2d_path=xcfg.ocean_mask_2d_path,
         ocean_mask_3d_path=xcfg.ocean_mask_3d_path,

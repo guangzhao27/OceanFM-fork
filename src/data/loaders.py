@@ -135,12 +135,15 @@ def build_train_val_test_from_filepaths(
 # --------- build loaders ---------
 
 def parallel_loader(dataset, batch_size: int, num_workers: int, shuffle: bool) -> DataLoader:
-    sampler = DistributedSampler(
-        dataset,
-        num_replicas=dist.get_world_size(),
-        rank=dist.get_rank(),
-        shuffle=shuffle,
-    )
+    if dist.is_available() and dist.is_initialized():
+        sampler = DistributedSampler(
+            dataset,
+            num_replicas=dist.get_world_size(),
+            rank=dist.get_rank(),
+            shuffle=shuffle,
+        )
+    else:
+        sampler = None  # DataLoader will handle shuffling normally
     return DataLoader(
         dataset,
         batch_size=batch_size,
@@ -189,16 +192,48 @@ def build_loader_from_xarray(
                       pin_memory=True,
                       collate_fn=collate_xarray_aurora)
 
+def build_single_gpu_loader_from_filepaths(
+    file_path: str,
+    xcfg: XarrayConfig,
+    batch_size: int = 4,
+    num_workers: int = 4,
+    external_stats_path: str = "",
+    ocean_mask_2d_path: str = "",
+    ocean_mask_3d_path: str = "",
+    shuffle: bool = False,
+) -> DataLoader:
+    """Build a single-GPU DataLoader from a file path (not distributed)."""
+    file_paths = [file_path] if isinstance(file_path, str) else file_path
+    dataset = MultiXarrayNextStep(
+        file_paths,
+        xcfg,
+        external_stats_path=external_stats_path,
+        ocean_mask_2d_path=ocean_mask_2d_path,
+        ocean_mask_3d_path=ocean_mask_3d_path,
+    )
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=num_workers,
+        pin_memory=True,
+        collate_fn=collate_xarray_aurora
+    )
+    
+    
+
 def build_train_val_test_dataloaders(
     file_paths, 
     xcfg, 
-    train_cfg,
+    use_deepspeed: bool,
     external_stats_path: str, 
     ocean_mask_2d_path: str,
     ocean_mask_3d_path: str,
     batch_size: int = 4,
-    num_workers: int = 4,
+    num_workers: int = 0,
 ) -> Dict[str, DataLoader]:
+    # this is the standard one for deepspeed parallel training
+    # val loader and test loader batch size is 1
     
     datasets = build_train_val_test_from_filepaths(
         file_paths,
@@ -211,9 +246,11 @@ def build_train_val_test_dataloaders(
     val_dataset = datasets["val"]
     test_dataset = datasets["test"] 
 
-    num_workers = train_cfg.num_workers
-    if train_cfg.deepspeed.enabled:
-        batch_size = max(1, batch_size // dist.get_world_size())
+    # num_workers = train_cfg.num_workers
+    if use_deepspeed:
+        
+        if dist.is_available() and dist.is_initialized():
+            batch_size = max(1, batch_size // dist.get_world_size())
         
         train_loader = parallel_loader(
             train_dataset,
@@ -223,13 +260,13 @@ def build_train_val_test_dataloaders(
         )
         val_loader = parallel_loader(
             val_dataset,
-            batch_size=batch_size,
+            batch_size=1,
             num_workers=num_workers,
             shuffle=False
         )
         test_loader = parallel_loader(
             test_dataset,
-            batch_size=batch_size,
+            batch_size=1,
             num_workers=num_workers,
             shuffle=False
         )

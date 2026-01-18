@@ -21,15 +21,32 @@ import numpy as np
 import xarray as xr
 
 def load_external_stats_from_summary(cfg, summary_ds):
-    
+    """
+    Populate external_stats_2d, external_stats_3d, and static_stats using a
+    precomputed summary dataset, and update aurora.normalisation tables. Level
+    keys are normalised so integer-like levels (e.g., 0.0) become "0".
+    """
+
+    def _level_key(var: str, level_val):
+        try:
+            lv_float = float(level_val)
+            if lv_float.is_integer():
+                level_str = str(int(lv_float))
+            else:
+                level_str = str(lv_float)
+        except Exception:
+            level_str = str(level_val)
+        return f"{var}_{level_str}"
+
     def aurora_stats_update(var_2d_dict, var_3d_dict, static_dict, levels):
         for v in var_2d_dict:
             locations[v] = var_2d_dict[v]['mean']
             scales[v] = var_2d_dict[v]['std']
         for v in var_3d_dict:
             for i, l in enumerate(levels):
-                locations[f'{v}_{l}'] = var_3d_dict[v]['mean'][i]
-                scales[f'{v}_{l}'] = var_3d_dict[v]['std'][i]
+                key = _level_key(v, l)
+                locations[key] = var_3d_dict[v]['mean'][i]
+                scales[key] = var_3d_dict[v]['std'][i]
         for v in static_dict:
             locations[v] = static_dict[v]['mean']
             scales[v] = static_dict[v]['std']
@@ -43,7 +60,9 @@ def load_external_stats_from_summary(cfg, summary_ds):
     external_stats_3d = {}
     static_stats = {}
 
-    levels = summary_ds['lev'].values
+    level_name = _find_dim(summary_ds, cfg.level_dim_candidates)
+    
+    levels = summary_ds[level_name].values
     num_levels = len(levels)
 
     # --- 2D variables (time, lat, lon): scalar mean and std ---
@@ -241,11 +260,12 @@ class XarrayNextStep(Dataset):
         self.time_name = _find_dim(ds, cfg.time_dim_candidates)
         self.lat_name  = _find_dim(ds, cfg.lat_dim_candidates)
         self.lon_name  = _find_dim(ds, cfg.lon_dim_candidates)
-        self.level_name = None
-        for cand in cfg.level_dim_candidates:
-            if cand in ds.dims or cand in ds.coords:
-                self.level_name = cand
-                break
+        self.level_name  = _find_dim(ds, cfg.level_dim_candidates)
+        # self.level_name = None
+        # for cand in cfg.level_dim_candidates:
+        #     if cand in ds.dims or cand in ds.coords:
+        #         self.level_name = cand
+        #         break
 
         # --- vars present
         var_2d_present, var_2d_missing = _partition_vars(ds, cfg.var_2d_names)
@@ -493,7 +513,7 @@ class XarrayNextStepFromPath(XarrayNextStep):
             XarrayNextStepFromPath._shared_external_stats_3d = \
             load_external_stats_from_summary(
                 cfg,
-                summary_ds
+                summary_ds, 
             )
 
         self.external_stats_2d = XarrayNextStepFromPath._shared_external_stats_2d
@@ -711,11 +731,12 @@ def main():
     time_name = _find_dim(ds, cfg.time_dim_candidates)
     lat_name  = _find_dim(ds, cfg.lat_dim_candidates)
     lon_name  = _find_dim(ds, cfg.lon_dim_candidates)
-    level_name = None
-    for cand in cfg.level_dim_candidates:
-        if cand in ds.dims or cand in ds.coords:
-            level_name = cand
-            break
+    level_name = _find_dim(ds, cfg.level_dim_candidates)
+    # level_name = None
+    # for cand in cfg.level_dim_candidates:
+    #     if cand in ds.dims or cand in ds.coords:
+    #         level_name = cand
+    #         break
     ds = ds.chunk(_dataset_chunks(cfg, ds, time_name, lat_name, lon_name, level_name))
 
     xarraydata = XarrayNextStep(

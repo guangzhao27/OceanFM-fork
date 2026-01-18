@@ -37,7 +37,7 @@ echo "=========================================="
 cd /pscratch/sd/g/gzhao27/OFM/data_processing
 
 # Run the merge script
-bash merge_so_thetao_nco.sh
+bash add_wind_nco.sh
 
 echo "=========================================="
 echo "Job completed at: $(date)"

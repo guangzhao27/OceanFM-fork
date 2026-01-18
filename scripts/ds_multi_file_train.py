@@ -11,8 +11,13 @@ from omegaconf import OmegaConf, DictConfig
 import hydra
 
 from src.models.aurora_wrappers import build_aurora_model
-from src.data.loaders import build_loader_from_xarray, build_toy_train_test_dataloaders, build_train_val_test_dataloaders
-from src.train.aurora_train import train, train_with_validation, test
+from src.data.loaders import (
+    build_loader_from_xarray, 
+    build_toy_train_test_dataloaders, 
+    build_train_val_test_dataloaders, 
+    build_single_gpu_loader_from_filepaths,
+    )
+from src.train.aurora_train import train, train_with_validation,validate, test
 # removed: from configs.xarray_config import XarrayConfig
 from aurora.normalisation import locations, scales
 import numpy as np
@@ -20,6 +25,7 @@ import wandb
 import torch
 import torch.distributed as dist
 import os
+from deepspeed.utils.zero_to_fp32 import get_fp32_state_dict_from_zero_checkpoint
 
 def is_rank_zero():
     if not dist.is_initialized():
@@ -74,17 +80,20 @@ def main(cfg: DictConfig):
     train_cfg = cfg.training
 
     # data_path = '/pscratch/sd/g/gzhao27/OFM/data/combined_ncar_cesm2_omip2_Omon_gr_v20190802_006201-012212.nc'
-    data_paths = [
-        "/pscratch/sd/g/gzhao27/OFM/data/combined_ncar_cesm2_omip2_Omon_gr_v20190802_006201-012212_2.zarr",
-        "/pscratch/sd/g/gzhao27/OFM/data/combined_ncar_cesm2_omip2_Omon_gr_v20190802_006201-012212.zarr",
-    ]
-    external_stats_2d, external_stats_3d = dummy_var_stats(xcfg)
+    data_paths = xcfg.data_paths
+    # [
+    #     "/pscratch/sd/g/gzhao27/OFM/data/combined_ncar_cesm2_omip2_Omon_gr_v20190802_006201-012212_2.zarr",
+    #     "/pscratch/sd/g/gzhao27/OFM/data/combined_ncar_cesm2_omip2_Omon_gr_v20190802_006201-012212.zarr",
+    # ]
+    # external_stats_2d, external_stats_3d = dummy_var_stats(xcfg)
     
     deepspeed.init_distributed()
+    
+    # test and val loaders with batch size 1
     loaders = build_train_val_test_dataloaders(
         file_paths=data_paths,
         xcfg=xcfg,
-        train_cfg=train_cfg,
+        use_deepspeed=train_cfg.deepspeed.enabled,
         external_stats_path=xcfg.external_stats_path,
         ocean_mask_2d_path=xcfg.ocean_mask_2d_path,
         ocean_mask_3d_path=xcfg.ocean_mask_3d_path,
@@ -118,6 +127,7 @@ def main(cfg: DictConfig):
         model=model,
         epochs=train_cfg.epochs,
         val_every=train_cfg.val_every,
+        log_every=train_cfg.get('log_every', 10),  # Default to 10 if not specified
         lr=train_cfg.lr,
         clip_grad=train_cfg.clip_grad,
         wandb_run=wandb_run,
@@ -126,6 +136,8 @@ def main(cfg: DictConfig):
     )
     print('training done. best val loss:', best_val)
     if best_ckpt and is_rank_zero():
+        # sd = get_fp32_state_dict_from_zero_checkpoint(checkpoint_dir, tag=f"global_step{global_step}")
+        # torch.save(sd, "/path/to/consolidated_fp32.pt")
         print(f"Best checkpoint saved at: {best_ckpt}")
 
     # Load best model for testing (only on rank 0 if checkpoint exists)
@@ -142,16 +154,40 @@ def main(cfg: DictConfig):
     # Run test evaluation
     if is_rank_zero():
         print('Starting test evaluation...')
-        test_metrics = test(
+        test_metrics = validate(
             loader=test_loader,
             model=model,
             device="cuda",
             wandb_run=wandb_run,
             use_bf16=True,
+            final_test=True,
             save_predictions=False
         )
-    if is_rank_zero():
+
         print(f"Test metrics: {test_metrics}")
+        
+        heldout_test_path = xcfg.heldout_test_path
+        if heldout_test_path:
+            print(f"Starting held-out test evaluation on {heldout_test_path}...")
+            heldout_loader = build_single_gpu_loader_from_filepaths( #build single loader
+                file_path=heldout_test_path,
+                xcfg=xcfg,
+                batch_size=1,
+                ocean_mask_2d_path=xcfg.ocean_mask_2d_path,
+                ocean_mask_3d_path=xcfg.ocean_mask_3d_path,
+                shuffle=False,
+                num_workers=0,
+            )
+            heldout_test_metrics = validate(
+                loader=heldout_loader,
+                model=model,
+                device="cuda",
+                wandb_run=wandb_run,
+                use_bf16=True,
+                save_predictions=False,
+                hold_out=True,
+            )
+            print(f"Held-out Test metrics: {heldout_test_metrics}")
     
     if wandb_enabled and is_rank_zero():
         wandb.finish()

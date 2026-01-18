@@ -69,40 +69,63 @@ def validate(
     wandb_run = None,
     use_bf16: bool = True,
     step: Optional[int] = None,
+    ds_engine = None,
+    final_test: bool = False,
+    save_predictions: bool = False,
+    hold_out: bool = False,
 ) -> Dict[str, float]:
     """
     Validation function - computes loss without gradients.
     
     Args:
         loader: Validation DataLoader
-        model: Model to validate
+        model: Model to validate (or DeepSpeed engine if ds_engine is provided)
         device: Device to run on
         wandb_run: Optional wandb run for logging
         use_bf16: Whether to use bfloat16 autocast
         step: Current training step for logging
+        ds_engine: DeepSpeed engine (if None, use standard PyTorch)
+        final_test: Whether this is final test (affects logging)
+        save_predictions: Whether to save predictions
+        hold_out: Whether this is held-out test set
     
     Returns:
         Dictionary with validation metrics
     """
-    model.eval()
     
-    use_autocast = use_bf16 and device is not None and device.startswith("cuda") and torch.cuda.is_available()
+    if ds_engine is not None:
+        ds_engine.eval()
+        use_autocast = False  # DeepSpeed handles precision
+    else:
+        model.eval()
+        model.to(device)
+        use_autocast = use_bf16 and device is not None and device.startswith("cuda") and torch.cuda.is_available()
     
     total_loss = 0
     num_batches = 0
     start_time = time.time()
     
     results = {}  # Initialize results dictionary
+    predictions = [] if save_predictions else None
+    targets = [] if save_predictions else None
     
     with torch.no_grad():
         for batch_in, batch_tgt in loader:
-            batch_in = batch_in.to(device)
-            batch_tgt = batch_tgt.to(device)
-            
-            with torch.amp.autocast(device_type='cuda', dtype=torch.bfloat16) if use_autocast else contextlib.nullcontext():
-                pred = model.forward(batch_in)
+            if ds_engine is not None:
+                batch_in = batch_in.to(ds_engine.local_rank)
+                batch_tgt = batch_tgt.to(ds_engine.local_rank)
+                pred = ds_engine(batch_in)
                 loss = next_step_loss(pred, batch_tgt)
                 metrics = next_step_metrics(pred, batch_tgt)
+                
+            else:
+                batch_in = batch_in.to(device)
+                batch_tgt = batch_tgt.to(device)
+                
+                with torch.amp.autocast(device_type='cuda', dtype=torch.bfloat16) if use_autocast else contextlib.nullcontext():
+                    pred = model.forward(batch_in)
+                    loss = next_step_loss(pred, batch_tgt)
+                    metrics = next_step_metrics(pred, batch_tgt)
             
             total_loss += loss.item()
             num_batches += 1
@@ -112,6 +135,10 @@ def validate(
                 if k not in results:
                     results[k] = 0.0
                 results[k] += v
+            
+            if save_predictions:
+                predictions.append(pred.cpu())
+                targets.append(batch_tgt.cpu())
     
     # Average the metrics
     results = {k: v / num_batches for k, v in results.items()}
@@ -123,7 +150,13 @@ def validate(
     # Log metrics
     if wandb_run is not None:
         try:
-            log_dict = {f"val/{k}": v for k, v in results.items()}
+            if final_test:
+                if hold_out:
+                    log_dict = {f"heldout_test/{k}": v for k, v in results.items()}
+                else:
+                    log_dict = {f"test/{k}": v for k, v in results.items()}
+            else:
+                log_dict = {f"val/{k}": v for k, v in results.items()}
             if step is not None:
                 wandb_run.log(log_dict, step=step)
             else:
@@ -131,8 +164,17 @@ def validate(
         except Exception:
             pass
     
-    print(f"Validation | loss {avg_loss:.4f} | time {val_time:.2f}s")
+    if final_test:
+        if hold_out:
+            print(f"Held-out Test | loss {avg_loss:.4f} | time {val_time:.2f}s")
+        else:
+            print(f"Final Test | loss {avg_loss:.4f} | time {val_time:.2f}s")
+    else:
+        print(f"Validation | loss {avg_loss:.4f} | time {val_time:.2f}s")
     
+    if save_predictions:
+        results["predictions"] = predictions
+        results["targets"] = targets
     return results
 
 def test(
@@ -141,7 +183,9 @@ def test(
     device: str = "cuda",
     wandb_run = None,
     use_bf16: bool = True,
+    ds_engine = None,
     save_predictions: bool = False,
+    hold_out: bool = False,
 ) -> Dict[str, float]:
     """
     Test function - computes final metrics and optionally saves predictions.
@@ -157,10 +201,13 @@ def test(
     Returns:
         Dictionary with test metrics
     """
-    model.eval()
-    model.to(device)
+    if ds_engine is not None:
+        ds_engine.eval()
+    else:
+        model.eval()
+        model.to(device)
     
-    use_autocast = use_bf16 and device is not None and device.startswith("cuda") and torch.cuda.is_available()
+        use_autocast = use_bf16 and device is not None and device.startswith("cuda") and torch.cuda.is_available()
     
     total_loss = 0
     num_batches = 0
@@ -212,11 +259,17 @@ def test(
     # Log metrics
     if wandb_run is not None:
         try:
-            wandb_run.log({f"test/{k}": v for k, v in results.items()})
+            if hold_out:
+                wandb_run.log({f"heldout_test/{k}": v for k, v in results.items()})
+            else:
+                wandb_run.log({f"test/{k}": v for k, v in results.items()})
         except Exception:
             pass
     
-    print(f"Test | loss {avg_loss:.4f} | time {test_time:.2f}s")
+    if hold_out:
+        print(f"Held-out Test | loss {avg_loss:.4f} | time {test_time:.2f}s")
+    else:
+        print(f"Test | loss {avg_loss:.4f} | time {test_time:.2f}s")
     
     if save_predictions:
         results["predictions"] = predictions
@@ -252,9 +305,14 @@ def train(
     Returns:
         Dictionary with training metrics
     """
-    model.train()
-    model.to(device)
-    
+    if ds_engine is not None:
+        ds_engine.train()
+    else:
+        model.train()
+        model.to(device)
+    # model.train()
+    # model.to(device)
+    # ds_engine.train()
     # use_autocast = use_bf16 and device is not None and device.startswith("cuda") and torch.cuda.is_available()
     # print("use_bf16:", use_bf16)
     total_loss = 0
@@ -270,7 +328,7 @@ def train(
         if ds_engine is not None:
             batch_in = batch_in.to(ds_engine.local_rank)
             batch_tgt = batch_tgt.to(ds_engine.local_rank)
-            pred = ds_engine(batch_in) # aurora not support bf16, need a wrapper function
+            pred = ds_engine(batch_in) # TODO: aurora not support bf16, need a wrapper function
             # the meta data lon after turn to bf16 will fall out of range and not monopolically increase
             loss = next_step_loss(pred, batch_tgt)
             # ds_engine.zero_grad()
@@ -300,7 +358,7 @@ def train(
             # global_rank = ds_engine.global_rank
             # print('global rank', global_rank, 'loss', loss.item())
         else:
-            with torch.amp.autocast(device_type='cuda', dtype=torch.bfloat16) if use_autocast else contextlib.nullcontext():
+            with torch.amp.autocast(device_type='cuda', dtype=torch.bfloat16) if use_bf16 else contextlib.nullcontext():
                 batch_in = batch_in.to(device)
                 batch_tgt = batch_tgt.to(device)    
                 pred = model.forward(batch_in)
@@ -349,7 +407,8 @@ def train_with_validation(
     val_loader: DataLoader,
     model,
     epochs: int = 100,
-    val_every: int = 10,
+    val_every: int = 100,
+    log_every: int = 10,
     lr: float = 3e-4,
     clip_grad: float = 1.0,
     device: str = "cuda",
@@ -440,7 +499,8 @@ def train_with_validation(
                 device=device,
                 wandb_run=wandb_run,
                 use_bf16=use_bf16,
-                step=step
+                step=step,
+                ds_engine=ds_engine,
             )
             
             # Save best model
@@ -451,4 +511,4 @@ def train_with_validation(
                 best_ckpt_path = ckpt_fullpath
                 print(f"Saved best model to: {best_ckpt_path}")
     
-    return model, best_val_loss, best_ckpt_path
+    return model, best_val_loss, best_ckpt_path, ds_engine

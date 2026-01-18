@@ -67,12 +67,19 @@ def check_file(data_path: str, ocean_mask: xr.DataArray, time_indices: List[int]
     }
     
     try:
-        # Open dataset - try with chunking first, fall back to no chunking if dask not available
-        try:
-            ds = xr.open_dataset(data_path, chunks={'time': 100}, decode_times=False)
-        except (ValueError, ImportError) as e:
-            # Dask not available or chunk manager issue, load without chunking
-            ds = xr.open_dataset(data_path, decode_times=False)
+        # Detect file type and open accordingly
+        is_zarr = data_path.endswith('.zarr') or os.path.isdir(data_path)
+        
+        if is_zarr:
+            # Open zarr file
+            ds = xr.open_zarr(data_path)
+        else:
+            # Open NetCDF file - try with chunking first, fall back to no chunking if dask not available
+            try:
+                ds = xr.open_dataset(data_path, chunks={'time': 100}, decode_times=False)
+            except (ValueError, ImportError) as e:
+                # Dask not available or chunk manager issue, load without chunking
+                ds = xr.open_dataset(data_path, decode_times=False)
         
         # Find the main data variable (skip coordinate variables)
         data_vars = [v for v in ds.data_vars if len(ds[v].dims) >= 3]
@@ -136,14 +143,14 @@ def check_file(data_path: str, ocean_mask: xr.DataArray, time_indices: List[int]
 def check_directory(base_dir: str, mask_path: str, recursive: bool = True, 
                    time_indices: List[int] = None, pattern: str = "*.nc") -> Dict:
     """
-    Check all NetCDF files in a directory against the mask.
+    Check all NetCDF and Zarr files in a directory against the mask.
     
     Args:
         base_dir: Base directory containing data files
         mask_path: Path to the mask file
         recursive: Whether to search subdirectories
         time_indices: List of time indices to check for each file
-        pattern: File pattern to match (default: *.nc)
+        pattern: File pattern to match (default: *.nc, use *.zarr for zarr files)
         
     Returns:
         Dictionary with overall results
@@ -156,7 +163,7 @@ def check_directory(base_dir: str, mask_path: str, recursive: bool = True,
     mask, mask_var_name = load_mask(mask_path)
     ocean_mask = (mask == 1)
     
-    # Find all NetCDF files
+    # Find all data files (NetCDF and/or Zarr)
     base_path = Path(base_dir)
     if recursive:
         files = sorted(base_path.rglob(pattern))
@@ -208,12 +215,15 @@ def check_directory(base_dir: str, mask_path: str, recursive: bool = True,
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Check if all masked ocean points in NetCDF files are non-NaN',
+        description='Check if all masked ocean points in NetCDF or Zarr files are non-NaN',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  # Check all files in a directory
+  # Check all NetCDF files in a directory
   python check_mask_validity.py /path/to/data 
+  
+  # Check all Zarr files in a directory
+  python check_mask_validity.py /path/to/data --pattern "*.zarr"
   
   # Check only files in the base directory (not subdirectories)
   python check_mask_validity.py /path/to/data --no-recursive
@@ -226,7 +236,7 @@ Examples:
         """
     )
     
-    parser.add_argument('base_dir', help='Base directory containing data files')
+    parser.add_argument('base_dir', help='Base directory containing data files (NetCDF or Zarr)')
     parser.add_argument('--mask_path', help='Path to the 3D mask NetCDF file', default="/global/cfs/cdirs/m4259/mapping_files_cmip/target_land_mask_20251103.nc")
     parser.add_argument('--no-recursive', action='store_true', 
                        help='Do not search subdirectories')
@@ -234,7 +244,7 @@ Examples:
                        default=[0, 100, 200, 300, -1],
                        help='Time indices to check (default: 0 100 200 300 -1)')
     parser.add_argument('--pattern', default='*.nc',
-                       help='File pattern to match (default: *.nc)')
+                       help='File pattern to match (default: *.nc, use *.zarr for zarr files)')
     
     args = parser.parse_args()
     

@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --qos=regular
-#SBATCH --time=4:00:00
-#SBATCH --nodes=8
+#SBATCH --time=12:00:00
+#SBATCH --nodes=4
 #SBATCH --ntasks-per-node=4
 #SBATCH --constraint=gpu
 #SBATCH --gpus-per-node=4
@@ -37,6 +37,16 @@ export MASTER_PORT=29500
 echo "MASTER_ADDR = $MASTER_ADDR"
 echo "MASTER_PORT = $MASTER_PORT"
 
+N=4
+BASE="/global/cfs/cdirs/m4259/OFM/OMIP_new/zarr_files_with_wind"
+TRAIN_LIST=$BASE/train_file_list.txt
+TEST_LIST=$BASE/test_file_list.txt
+TRAIN_FILES=$(head -n $N $TRAIN_LIST | \
+  sed "s|^|\"$BASE/|" | sed 's|$|"|' | \
+  paste -sd, -)
+TEST_FILES=$(sed "s|^|\"$BASE/|" $TEST_LIST | sed 's|$|"|' | paste -sd, -)
+
+
 srun --ntasks=$NUM_NODES \
      --ntasks-per-node=1 \
      torchrun \
@@ -44,7 +54,15 @@ srun --ntasks=$NUM_NODES \
          --nproc_per_node=4 \
          --rdzv_backend=c10d \
          --rdzv_endpoint=$MASTER_ADDR:$MASTER_PORT \
-         scripts/ds_multi_file_train.py
+         scripts/ds_multi_file_train.py \
+            xarray.external_stats_path="/global/cfs/cdirs/m4259/OFM/OMIP_new/zarr_files_with_wind/averaged_summary_statistics.nc" \
+            xarray.ocean_mask_2d_path="/global/cfs/cdirs/m4259/OFM/OMIP_new/zarr_files_with_wind/2d_land_mask.nc" \
+            xarray.ocean_mask_3d_path="/global/cfs/cdirs/m4259/OFM/OMIP_new/zarr_files_with_wind/3d_land_mask.nc" \
+            "xarray.data_paths=[$TRAIN_FILES]" \
+            "xarray.heldout_test_path=[$TEST_FILES]" \
+            training.batch_size=16 \
+            aurora_model.stage=XS \
+            training.epochs=1
 
 
 # srun --ntasks=8 \

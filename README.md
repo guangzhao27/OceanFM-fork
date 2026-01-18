@@ -5,6 +5,8 @@ The first Ocean Foundation Model with CMIP6
 
 # DeepSpeed Command
 
+Single GPU run: python scirpts/ds_toy_train.py
+
 Single node run: deepspeed scripts/ds_toy_train.py
 Multiple node run: 
 
@@ -29,13 +31,25 @@ command ends all deepspeed processes in NERSC
 
 The data directory: `/global/cfs/cdirs/m4259/OFM/OMIP_new`
 
+# Generate Zarr Data
+toy run required data:
+zarr data_list: 
+combined_ncar_cesm2_omip2_Omon_gr_v20190802_006201-012212.zarr
+combined_ncar_cesm2_omip2_Omon_gr_v20190802_006201-012212_2.zarr
+mask_2d_path
+mask_3d_path
+external_stats_path
+
+# Test files
+notebook test: /pscratch/sd/g/gzhao27/OFM/notebooks
+
+# 202601, running data detail
+/pscratch/sd/g/gzhao27/OFM/data_processing/data_processing_readme.txt 
 
 # TODO:
-1. Test the build_train_val_test_dataloaders function
 1. automatically switch among different model size within the config
-2. solve the kelvin data in thetao, include thetao_Omon_ACCESS-OM2_omip2_r1i1p1f1_180x360_000101-036612_kelvin
-thetao_Omon_ACCESS-OM2-025_omip2_r1i1p1f1_180x360_000101-036612
 3. in data processing combine 2d vaiables to .nc files, autocheck if the variable included in the combined.nc
+4. aurora not support bf16, need a wrapper function, context: /pscratch/sd/g/gzhao27/OFM/src/train/aurora_train.py
 
 
 # Error of regridding:
@@ -107,3 +121,40 @@ bash -c "torchrun \
 
 
   changed file /pscratch/sd/g/gzhao27/conda/OFM/lib/python3.10/site-packages/aurora/batch.py for bf16 training
+
+
+multi file data loader works, run test_train_val_loader
+OFM run local multi file with toy data works
+OFM run local multi file with zarr serious one, not work yet, port problem
+
+
+TOFINISH:
+2. save ds engine for every 1000 steps, also the best performance model
+1. verify the performance validate every 1000 steps, not just epochs. 
+3. set the random seed, so the sampling is the same to continue training
+3. record different metrics, include the spectrum one
+2. automatically submit jobs for N = 4, 9, 14
+3. validate and test should use deepspeed too
+
+
+
+
+test models with ds_engine instead of single model 
+During training (all ranks):
+
+# inside training loop
+if global_step % save_every == 0:
+    ds_engine.save_checkpoint(checkpoint_dir, tag=f"global_step{global_step}")
+
+
+(DeepSpeed writes ZeRO-style checkpoint files.)
+
+After training: create consolidated fp32 checkpoint (run on multi-rank job but write only on rank 0):
+
+from deepspeed.utils.zero_to_fp32 import get_fp32_state_dict_from_zero_checkpoint
+if is_rank_zero():
+    sd = get_fp32_state_dict_from_zero_checkpoint(checkpoint_dir, tag=f"global_step{global_step}")
+    torch.save(sd, "/path/to/consolidated_fp32.pt")
+
+
+47852008 check the batch run result
