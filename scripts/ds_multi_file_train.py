@@ -73,6 +73,8 @@ def dummy_var_stats(cfg):
 
 @hydra.main(version_base=None, config_path="../configs", config_name="deepspeed_config")
 def main(cfg: DictConfig):
+    if is_rank_zero():
+        print(OmegaConf.to_yaml(cfg))
     # cfg is a DictConfig with sections `xarray` and `aurora_model`
     print(f"Current working directory: {os.getcwd()}")
     xcfg = cfg.xarray
@@ -89,6 +91,11 @@ def main(cfg: DictConfig):
     
     deepspeed.init_distributed()
     
+    # Set device for this rank to avoid GPU mapping issues
+    # Get local rank from environment or from distributed group
+    local_rank = int(os.environ.get('LOCAL_RANK', torch.distributed.get_rank() % torch.cuda.device_count()))
+    print(f"Rank {dist.get_rank()} using GPU {local_rank}") # TO CHECK
+    
     # test and val loaders with batch size 1
     loaders = build_train_val_test_dataloaders(
         file_paths=data_paths,
@@ -99,11 +106,16 @@ def main(cfg: DictConfig):
         ocean_mask_3d_path=xcfg.ocean_mask_3d_path,
         batch_size=train_cfg.batch_size,
         num_workers=0,
+        sampling_rate=float(getattr(train_cfg, 'sampling_rate', 1.0)),
     )
     train_loader = loaders['train']
     val_loader = loaders['val']
     test_loader = loaders['test']
-    print('loader built.')
+    if is_rank_zero():
+        print(f"train loader size: {len(train_loader.dataset)}")
+        print(f"val loader size: {len(val_loader.dataset)}")
+        print(f"test loader size: {len(test_loader.dataset)}")
+        print('loader built.')
     
     # pass aurora model config to builder
     use_small = train_cfg.get('use_small_model', True)
@@ -118,10 +130,13 @@ def main(cfg: DictConfig):
     wandb_run = None
     if wandb_enabled and is_rank_zero():
         wandb_project = str(getattr(cfg, 'wandb', {}).get('project', 'aurora-training'))
-        wandb_name = str(getattr(cfg, 'wandb', {}).get('name', 'run_train'))
+        wandb_name = cfg.wandb.run_name
         wandb_run = wandb.init(project=wandb_project, name=wandb_name)
+        print(f"WandB starting running")
+        log_dir = wandb_run.dir
+        print(f"  Log Path: {log_dir}")
     
-    model, best_val, best_ckpt = train_with_validation(
+    model, best_val, ckpt_dir, ds_engine = train_with_validation(
         train_loader=train_loader,
         val_loader=val_loader,
         model=model,
@@ -133,60 +148,104 @@ def main(cfg: DictConfig):
         wandb_run=wandb_run,
         use_bf16=train_cfg.use_bf16,
         ds_train_cfg=train_cfg.deepspeed,
+        run_name=cfg.wandb.run_name,
+        resume_checkpoint_path=getattr(train_cfg, 'resume_checkpoint_path', None),
     )
     print('training done. best val loss:', best_val)
-    if best_ckpt and is_rank_zero():
+    if ckpt_dir and is_rank_zero():
         # sd = get_fp32_state_dict_from_zero_checkpoint(checkpoint_dir, tag=f"global_step{global_step}")
         # torch.save(sd, "/path/to/consolidated_fp32.pt")
-        print(f"Best checkpoint saved at: {best_ckpt}")
+        print(f"Best checkpoint saved at: {ckpt_dir}")
 
-    # Load best model for testing (only on rank 0 if checkpoint exists)
+    # Load best model for testing - synchronize across all ranks
     if is_rank_zero():
-        try:
-            if best_ckpt:
-                model.load_state_dict(torch.load(best_ckpt))
-                print('Loaded best model for testing')
-            else:
-                print('Warning: No best checkpoint path returned; using final model state.')
-        except Exception as e:
-            print(f'Warning: Could not load best model: {e}. Using final model state.')
-
-    # Run test evaluation
+        print('Loading best checkpoint for testing...')
+    
+    # All ranks load the checkpoint (DeepSpeed handles distributed loading)
+    ds_engine.load_checkpoint(ckpt_dir, tag="best_model")
+    
+    # Synchronize all processes
+    if dist.is_initialized():
+        dist.barrier() # TO CHECK
+    
     if is_rank_zero():
         print('Starting test evaluation...')
-        test_metrics = validate(
-            loader=test_loader,
+    
+    test_metrics = validate(
+        loader=test_loader, # TO CHECK: use train_loader for test?
+        model=model,
+        device="cuda",
+        wandb_run=wandb_run,
+        use_bf16=True,
+        final_test=True,
+        save_predictions=False,
+        ds_engine=ds_engine,
+    )
+    print(f"Test metrics: {test_metrics}")
+    
+    # if is_rank_zero():
+        
+        
+    #     try:
+    #         if best_ckpt:
+    #             model.load_state_dict(torch.load(best_ckpt))
+    #             print('Loaded best model for testing')
+    #         else:
+    #             print('Warning: No best checkpoint path returned; using final model state.')
+    #     except Exception as e:
+    #         print(f'Warning: Could not load best model: {e}. Using final model state.')
+
+    # Run test evaluation
+    # if is_rank_zero():
+    #     print('Starting test evaluation...')
+    #     test_metrics = validate(
+    #         loader=test_loader,
+    #         model=model,
+    #         device="cuda",
+    #         wandb_run=wandb_run,
+    #         use_bf16=True,
+    #         final_test=True,
+    #         save_predictions=False
+    #     )
+
+    #     print(f"Test metrics: {test_metrics}")
+        
+    heldout_test_path = xcfg.heldout_test_path
+    if heldout_test_path:
+        if is_rank_zero():
+            print(f"Starting held-out test evaluation on {heldout_test_path}...")
+        
+        # heldout_loader = build_single_gpu_loader_from_filepaths( #build single loader
+        #     file_path=heldout_test_path,
+        #     xcfg=xcfg,
+        #     batch_size=1,
+        #     ocean_mask_2d_path=xcfg.ocean_mask_2d_path,
+        #     ocean_mask_3d_path=xcfg.ocean_mask_3d_path,
+        #     shuffle=False,
+        #     num_workers=0,
+        # )
+        heldout_loader = build_train_val_test_dataloaders(
+            file_paths = heldout_test_path,
+            xcfg=xcfg,
+            use_deepspeed=train_cfg.deepspeed.enabled,
+            external_stats_path=xcfg.external_stats_path,
+            ocean_mask_2d_path=xcfg.ocean_mask_2d_path,
+            ocean_mask_3d_path=xcfg.ocean_mask_3d_path,
+            batch_size=train_cfg.batch_size,
+            num_workers=0,
+        )['test'] # TO CHECK: use 'train' split for heldout test?
+        heldout_test_metrics = validate(
+            loader=heldout_loader,
             model=model,
             device="cuda",
             wandb_run=wandb_run,
             use_bf16=True,
+            save_predictions=False,
             final_test=True,
-            save_predictions=False
+            hold_out=True,
+            ds_engine=ds_engine,
         )
-
-        print(f"Test metrics: {test_metrics}")
-        
-        heldout_test_path = xcfg.heldout_test_path
-        if heldout_test_path:
-            print(f"Starting held-out test evaluation on {heldout_test_path}...")
-            heldout_loader = build_single_gpu_loader_from_filepaths( #build single loader
-                file_path=heldout_test_path,
-                xcfg=xcfg,
-                batch_size=1,
-                ocean_mask_2d_path=xcfg.ocean_mask_2d_path,
-                ocean_mask_3d_path=xcfg.ocean_mask_3d_path,
-                shuffle=False,
-                num_workers=0,
-            )
-            heldout_test_metrics = validate(
-                loader=heldout_loader,
-                model=model,
-                device="cuda",
-                wandb_run=wandb_run,
-                use_bf16=True,
-                save_predictions=False,
-                hold_out=True,
-            )
+        if is_rank_zero():
             print(f"Held-out Test metrics: {heldout_test_metrics}")
     
     if wandb_enabled and is_rank_zero():

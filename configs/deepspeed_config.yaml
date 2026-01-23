@@ -44,6 +44,30 @@ aurora_model:
 
 # Model stage configurations: S (Small), M (Medium), L (Large)
 model_stages:
+  XXXS:
+    encoder_depths: [1, 1, 1]
+    decoder_depths: [1, 1, 1]
+    encoder_num_heads: [1, 1, 2]
+    decoder_num_heads: [2, 1, 1]
+    latent_levels: 4
+    patch_size: 4
+    embed_dim: 96
+    num_heads: 2
+    bf_16_mode: false
+    stabilise_time_agg: false
+    max_history_size: 2
+  XXS:
+    encoder_depths: [1, 1, 1]
+    decoder_depths: [1, 1, 1]
+    encoder_num_heads: [1, 2, 4]
+    decoder_num_heads: [4, 2, 1]
+    latent_levels: 4
+    patch_size: 4
+    embed_dim: 128
+    num_heads: 2
+    bf_16_mode: false
+    stabilise_time_agg: false
+    max_history_size: 2
   XS:
     encoder_depths: [1, 2, 1]
     decoder_depths: [1, 2, 1]
@@ -100,11 +124,14 @@ training:
   val_every: 100  # Validate every N training steps (not epochs)
   log_every: 10  # Log training metrics every N training steps
   lr: 3e-4
+  sampling_rate: 1.0
   clip_grad: 1.0
   batch_size: 16  # This is the total batch size across all GPUs
   num_workers: 0
   use_bf16: true
   use_small_model: false  # Use full Aurora model
+  resume_checkpoint_path: null  # Path to resume checkpoint
+  save_checkpoint_path: "./checkpoints"  # Path to save checkpoints
   deepspeed:
     enabled: true
     config:
@@ -164,5 +191,5 @@ tuning:
 
 wandb:
   project: aurora-training
-  name: with_wind_test  # Matches run_big_toy.sh
+  run_name: with_wind_test  # Matches run_big_toy.sh
   enabled: true  # Matches run_big_toy.sh

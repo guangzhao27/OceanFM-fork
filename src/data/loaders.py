@@ -122,7 +122,11 @@ def build_train_val_test_from_filepaths(
         external_stats_path=external_stats_path,
         ocean_mask_2d_path=ocean_mask_2d_path,
         ocean_mask_3d_path=ocean_mask_3d_path,
+        normalise_inputs=xcfg.normalise_inputs,
+        normalise_targets=xcfg.normalise_targets,
     )
+    print("full_ds normalise_inputs:", full_ds.normalise_inputs)
+    print("full_ds normalise_targets:", full_ds.normalise_targets)
     train_ds = Subset(full_ds, full_ds.get_split("train"))
     val_ds   = Subset(full_ds, full_ds.get_split("val"))
     test_ds  = Subset(full_ds, full_ds.get_split("test"))
@@ -181,9 +185,11 @@ def build_loader_from_xarray(
             external_stats_path=xcfg.external_stats_path,
             ocean_mask_2d_path=xcfg.ocean_mask_2d_path,
             ocean_mask_3d_path=xcfg.ocean_mask_3d_path,
-            normalise_inputs=True,
-            normalise_targets=True,
+            normalise_inputs=xcfg.normalise_inputs,
+            normalise_targets=xcfg.normalise_targets,
         )
+        print("dataset normalise_inputs:", dataset.normalise_inputs)
+        print("dataset normalise_targets:", dataset.normalise_targets)
     
     return DataLoader(dataset,
                       batch_size=batch_size,
@@ -210,7 +216,11 @@ def build_single_gpu_loader_from_filepaths(
         external_stats_path=external_stats_path,
         ocean_mask_2d_path=ocean_mask_2d_path,
         ocean_mask_3d_path=ocean_mask_3d_path,
+        normalise_inputs=xcfg.normalise_inputs,
+        normalise_targets=xcfg.normalise_targets,
     )
+    print("Single GPU loader dataset normalise_inputs:", dataset.normalise_inputs)
+    print("Single GPU loader dataset normalise_targets:", dataset.normalise_targets)
     return DataLoader(
         dataset,
         batch_size=batch_size,
@@ -231,6 +241,7 @@ def build_train_val_test_dataloaders(
     ocean_mask_3d_path: str,
     batch_size: int = 4,
     num_workers: int = 0,
+    sampling_rate: float = 1.0,
 ) -> Dict[str, DataLoader]:
     # this is the standard one for deepspeed parallel training
     # val loader and test loader batch size is 1
@@ -246,6 +257,19 @@ def build_train_val_test_dataloaders(
     val_dataset = datasets["val"]
     test_dataset = datasets["test"] 
 
+    # Optionally subsample datasets to reduce loader sizes
+    def subsample(ds, rate: float):
+        if rate >= 1.0:
+            return ds
+        n = len(ds)
+        k = max(1, int(n * rate))
+        idx = torch.randperm(n)[:k].tolist()
+        return Subset(ds, idx)
+
+    train_dataset = subsample(train_dataset, sampling_rate)
+    val_dataset = subsample(val_dataset, sampling_rate)
+    test_dataset = subsample(test_dataset, sampling_rate)
+
     # num_workers = train_cfg.num_workers
     if use_deepspeed:
         
@@ -260,13 +284,13 @@ def build_train_val_test_dataloaders(
         )
         val_loader = parallel_loader(
             val_dataset,
-            batch_size=1,
+            batch_size=batch_size*4,
             num_workers=num_workers,
             shuffle=False
         )
         test_loader = parallel_loader(
             test_dataset,
-            batch_size=1,
+            batch_size=batch_size*4,
             num_workers=num_workers,
             shuffle=False
         )
@@ -294,7 +318,7 @@ def build_train_val_test_dataloaders(
     
     # val_loader = DataLoader(
     #     val_ds,
-    #     batch_size=batch_size,
+    #     batch_size=batch_size*4,
     #     shuffle=False,
     #     num_workers=num_workers,
     #     pin_memory=True,
@@ -326,6 +350,7 @@ def build_toy_train_test_dataloaders(
     test_ratio: float = 0.82,
     external_stats_2d: Optional[Dict[str, Tuple[float, float]]] = None,
     external_stats_3d: Optional[Dict[str, Tuple[float, float]]] = None,
+    sampling_rate: float = 1.0,
 ) -> Dict[str, DataLoader]:
     """
     Build DataLoaders for train, validation, and test sets by splitting
@@ -342,6 +367,19 @@ def build_toy_train_test_dataloaders(
     train_dataset = datasets["train"]
     val_dataset = datasets["val"]
     test_dataset = datasets["test"]
+
+    # Optionally subsample datasets to reduce loader sizes
+    def subsample(ds, rate: float):
+        if rate >= 1.0:
+            return ds
+        n = len(ds)
+        k = max(1, int(n * rate))
+        idx = torch.randperm(n)[:k].tolist()
+        return Subset(ds, idx)
+
+    train_dataset = subsample(train_dataset, sampling_rate)
+    val_dataset = subsample(val_dataset, sampling_rate)
+    test_dataset = subsample(test_dataset, sampling_rate)
 
     # Optional DistributedSampler for training if distributed is initialized
     # sampler = None

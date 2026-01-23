@@ -10,6 +10,9 @@ from typing import Optional, List, Dict
 import deepspeed
 from omegaconf import OmegaConf
 import torch.distributed as dist
+from pathlib import Path
+from deepspeed.profiling.flops_profiler import FlopsProfiler
+import numpy as np
 
 # def train(
 #     loader: DataLoader,
@@ -62,6 +65,13 @@ import torch.distributed as dist
 
 #     return model
 
+def _is_rank_zero():
+    """Check if current process is rank 0."""
+    if not dist.is_initialized():
+        return True
+    return dist.get_rank() == 0
+
+
 def validate(
     loader: DataLoader,
     model,
@@ -75,13 +85,14 @@ def validate(
     hold_out: bool = False,
 ) -> Dict[str, float]:
     """
-    Validation function - computes loss without gradients.
+    Validation function with proper distributed training support.
+    Computes loss without gradients and averages metrics across all GPUs.
     
     Args:
         loader: Validation DataLoader
         model: Model to validate (or DeepSpeed engine if ds_engine is provided)
         device: Device to run on
-        wandb_run: Optional wandb run for logging
+        wandb_run: Optional wandb run for logging (only used on rank 0)
         use_bf16: Whether to use bfloat16 autocast
         step: Current training step for logging
         ds_engine: DeepSpeed engine (if None, use standard PyTorch)
@@ -90,18 +101,20 @@ def validate(
         hold_out: Whether this is held-out test set
     
     Returns:
-        Dictionary with validation metrics
+        Dictionary with validation metrics (averaged across all GPUs)
     """
     
     if ds_engine is not None:
-        ds_engine.eval()
+        # For DeepSpeed, don't call eval() - just ensure no gradients
         use_autocast = False  # DeepSpeed handles precision
+        current_device = ds_engine.local_rank
     else:
         model.eval()
         model.to(device)
         use_autocast = use_bf16 and device is not None and device.startswith("cuda") and torch.cuda.is_available()
+        current_device = device
     
-    total_loss = 0
+    total_loss = 0.0
     num_batches = 0
     start_time = time.time()
     
@@ -112,8 +125,8 @@ def validate(
     with torch.no_grad():
         for batch_in, batch_tgt in loader:
             if ds_engine is not None:
-                batch_in = batch_in.to(ds_engine.local_rank)
-                batch_tgt = batch_tgt.to(ds_engine.local_rank)
+                batch_in = batch_in.to(current_device)
+                batch_tgt = batch_tgt.to(current_device)
                 pred = ds_engine(batch_in)
                 loss = next_step_loss(pred, batch_tgt)
                 metrics = next_step_metrics(pred, batch_tgt)
@@ -140,15 +153,41 @@ def validate(
                 predictions.append(pred.cpu())
                 targets.append(batch_tgt.cpu())
     
+    # Synchronize metrics across all GPUs
+    if dist.is_initialized():
+        # Convert scalars to tensors for all_reduce
+        loss_tensor = torch.tensor(total_loss, dtype=torch.float32, device=current_device)
+        num_batches_tensor = torch.tensor(num_batches, dtype=torch.float32, device=current_device)
+        
+        # Average across all GPUs
+        dist.all_reduce(loss_tensor, op=dist.ReduceOp.SUM)
+        dist.all_reduce(num_batches_tensor, op=dist.ReduceOp.SUM)
+        
+        world_size = dist.get_world_size()
+        total_loss = loss_tensor.item() / world_size
+        total_batches = num_batches_tensor.item() / world_size
+        
+        # Average metrics tensors
+        for k in results:
+            metric_tensor = torch.tensor(results[k], dtype=torch.float32, device=current_device)
+            dist.all_reduce(metric_tensor, op=dist.ReduceOp.SUM)
+            results[k] = metric_tensor.item() / world_size
+        
+        num_batches = int(total_batches)
+    
     # Average the metrics
-    results = {k: v / num_batches for k, v in results.items()}
-    avg_loss = total_loss / num_batches  # Calculate average loss
-    val_time = time.time() - start_time  # Calculate validation time
+    if num_batches > 0:
+        results = {k: v / num_batches for k, v in results.items()}
+        avg_loss = total_loss / num_batches
+    else:
+        avg_loss = 0.0
+    
+    val_time = time.time() - start_time
     results["loss"] = avg_loss
     results["time"] = val_time
     
-    # Log metrics
-    if wandb_run is not None:
+    # Log metrics only on rank 0
+    if _is_rank_zero() and wandb_run is not None:
         try:
             if final_test:
                 if hold_out:
@@ -164,13 +203,15 @@ def validate(
         except Exception:
             pass
     
-    if final_test:
-        if hold_out:
-            print(f"Held-out Test | loss {avg_loss:.4f} | time {val_time:.2f}s")
+    # Print only on rank 0
+    if _is_rank_zero():
+        if final_test:
+            if hold_out:
+                print(f"Held-out Test | loss {avg_loss:.4f} | time {val_time:.2f}s")
+            else:
+                print(f"Final Test | loss {avg_loss:.4f} | time {val_time:.2f}s")
         else:
-            print(f"Final Test | loss {avg_loss:.4f} | time {val_time:.2f}s")
-    else:
-        print(f"Validation | loss {avg_loss:.4f} | time {val_time:.2f}s")
+            print(f"Validation | loss {avg_loss:.4f} | time {val_time:.2f}s")
     
     if save_predictions:
         results["predictions"] = predictions
@@ -188,28 +229,33 @@ def test(
     hold_out: bool = False,
 ) -> Dict[str, float]:
     """
-    Test function - computes final metrics and optionally saves predictions.
+    Test function with distributed training support.
+    Computes final metrics and averages across all GPUs.
     
     Args:
         loader: Test DataLoader
         model: Model to test
         device: Device to run on
-        wandb_run: Optional wandb run for logging
+        wandb_run: Optional wandb run for logging (only used on rank 0)
         use_bf16: Whether to use bfloat16 autocast
+        ds_engine: DeepSpeed engine (if None, use standard PyTorch)
         save_predictions: Whether to save predictions for analysis
+        hold_out: Whether this is held-out test set
     
     Returns:
-        Dictionary with test metrics
+        Dictionary with test metrics (averaged across all GPUs)
     """
     if ds_engine is not None:
-        ds_engine.eval()
+        # Don't call eval() on DeepSpeed engine
+        use_autocast = False
+        current_device = ds_engine.local_rank
     else:
         model.eval()
         model.to(device)
-    
         use_autocast = use_bf16 and device is not None and device.startswith("cuda") and torch.cuda.is_available()
+        current_device = device
     
-    total_loss = 0
+    total_loss = 0.0
     num_batches = 0
     start_time = time.time()
     
@@ -220,13 +266,20 @@ def test(
     
     with torch.no_grad():
         for batch_in, batch_tgt in loader:
-            batch_in = batch_in.to(device)
-            batch_tgt = batch_tgt.to(device)
-            
-            with torch.amp.autocast(device_type='cuda', dtype=torch.bfloat16) if use_autocast else contextlib.nullcontext():
-                pred = model.forward(batch_in)
+            if ds_engine is not None:
+                batch_in = batch_in.to(current_device)
+                batch_tgt = batch_tgt.to(current_device)
+                pred = ds_engine(batch_in)
                 loss = next_step_loss(pred, batch_tgt)
                 metrics = next_step_metrics(pred, batch_tgt)
+            else:
+                batch_in = batch_in.to(device)
+                batch_tgt = batch_tgt.to(device)
+                
+                with torch.amp.autocast(device_type='cuda', dtype=torch.bfloat16) if use_autocast else contextlib.nullcontext():
+                    pred = model.forward(batch_in)
+                    loss = next_step_loss(pred, batch_tgt)
+                    metrics = next_step_metrics(pred, batch_tgt)
             
             total_loss += loss.item()
             num_batches += 1
@@ -241,23 +294,51 @@ def test(
                 predictions.append(pred.cpu())
                 targets.append(batch_tgt.cpu())
     
+    # Synchronize metrics across all GPUs
+    if dist.is_initialized():
+        # Convert scalars to tensors for all_reduce
+        loss_tensor = torch.tensor(total_loss, dtype=torch.float32, device=current_device)
+        num_batches_tensor = torch.tensor(num_batches, dtype=torch.float32, device=current_device)
+        
+        # Average across all GPUs
+        dist.all_reduce(loss_tensor, op=dist.ReduceOp.SUM)
+        dist.all_reduce(num_batches_tensor, op=dist.ReduceOp.SUM)
+        
+        world_size = dist.get_world_size()
+        total_loss = loss_tensor.item() / world_size
+        total_batches = num_batches_tensor.item() / world_size
+        
+        # Average metrics tensors
+        for k in results:
+            metric_tensor = torch.tensor(results[k], dtype=torch.float32, device=current_device)
+            dist.all_reduce(metric_tensor, op=dist.ReduceOp.SUM)
+            results[k] = metric_tensor.item() / world_size
+        
+        num_batches = int(total_batches)
+    
     # Average the metrics
-    results = {k: v / num_batches for k, v in results.items()}
-    avg_loss = total_loss / num_batches  # Calculate average loss
-    test_time = time.time() - start_time  # Calculate test time
+    if num_batches > 0:
+        results = {k: v / num_batches for k, v in results.items()}
+        avg_loss = total_loss / num_batches
+    else:
+        avg_loss = 0.0
+    
+    test_time = time.time() - start_time
     results["loss"] = avg_loss
     results["time"] = test_time
-    # Attach CUDA memory stats if available
-    try:
-        if torch.cuda.is_available() and (device is not None and str(device).startswith("cuda")):
-            results["mem_alloc_gb"] = float(torch.cuda.memory_allocated() / 1e9)
-            results["mem_reserved_gb"] = float(torch.cuda.memory_reserved() / 1e9)
-            results["mem_max_alloc_gb"] = float(torch.cuda.max_memory_allocated() / 1e9)
-    except Exception:
-        pass
     
-    # Log metrics
-    if wandb_run is not None:
+    # Attach CUDA memory stats if available (only on rank 0)
+    if _is_rank_zero():
+        try:
+            if torch.cuda.is_available() and (device is not None and str(device).startswith("cuda")):
+                results["mem_alloc_gb"] = float(torch.cuda.memory_allocated() / 1e9)
+                results["mem_reserved_gb"] = float(torch.cuda.memory_reserved() / 1e9)
+                results["mem_max_alloc_gb"] = float(torch.cuda.max_memory_allocated() / 1e9)
+        except Exception:
+            pass
+    
+    # Log metrics only on rank 0
+    if _is_rank_zero() and wandb_run is not None:
         try:
             if hold_out:
                 wandb_run.log({f"heldout_test/{k}": v for k, v in results.items()})
@@ -266,10 +347,12 @@ def test(
         except Exception:
             pass
     
-    if hold_out:
-        print(f"Held-out Test | loss {avg_loss:.4f} | time {test_time:.2f}s")
-    else:
-        print(f"Test | loss {avg_loss:.4f} | time {test_time:.2f}s")
+    # Print only on rank 0
+    if _is_rank_zero():
+        if hold_out:
+            print(f"Held-out Test | loss {avg_loss:.4f} | time {test_time:.2f}s")
+        else:
+            print(f"Test | loss {avg_loss:.4f} | time {test_time:.2f}s")
     
     if save_predictions:
         results["predictions"] = predictions
@@ -325,48 +408,16 @@ def train(
         #     # pred = model.forward(batch_in)
         #     # loss = next_step_loss(pred, batch_tgt)
         
-        if ds_engine is not None:
-            batch_in = batch_in.to(ds_engine.local_rank)
-            batch_tgt = batch_tgt.to(ds_engine.local_rank)
-            pred = ds_engine(batch_in) # TODO: aurora not support bf16, need a wrapper function
-            # the meta data lon after turn to bf16 will fall out of range and not monopolically increase
-            loss = next_step_loss(pred, batch_tgt)
-            # ds_engine.zero_grad()
-            ds_engine.backward(loss)
-            # rely on DeepSpeed for gradient clipping per config
-            ds_engine.step()
-            # print("loss (deepspeed):", loss.item())
-            
-            if i == 0:
-                for name, param in ds_engine.module.named_parameters():
-                    print("Param:", name, "dtype:", param.dtype)
-                    break
-
-                # Input + Pred dtype
-                # print("batch_in dtype:", batch_in.dtype)
-                # print("pred dtype:", pred.dtype)
-                # print("loss dtype:", loss.dtype)
-                global_rank = ds_engine.global_rank
-                mem_allocated = torch.cuda.memory_allocated() / (1024 ** 3)
-                mem_reserved = torch.cuda.memory_reserved() / (1024 ** 3)
-                mem_max_allocated = torch.cuda.max_memory_allocated() / (1024 ** 3)
-
-                print(f"[Global Rank {global_rank}] GPU memory allocated: {mem_allocated:.2f} GB | reserved: {mem_reserved:.2f} GB | max allocated: {mem_max_allocated:.2f} GB")
-                print(f"[Global Rank {global_rank}] loss at batch {i}: {loss.item():.4f}")
-                print(f"[Global Rank {global_rank}] meta data at batch {i}: {batch_in.metadata.time}")
-            # deepspeed.comm.barrier()
-            # global_rank = ds_engine.global_rank
-            # print('global rank', global_rank, 'loss', loss.item())
-        else:
-            with torch.amp.autocast(device_type='cuda', dtype=torch.bfloat16) if use_bf16 else contextlib.nullcontext():
-                batch_in = batch_in.to(device)
-                batch_tgt = batch_tgt.to(device)    
-                pred = model.forward(batch_in)
-                loss = next_step_loss(pred, batch_tgt)
-                optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
-                optimizer.step()
+        loss = train_step(
+            model=model,
+            opt=optimizer,
+            batch_in=batch_in,
+            batch_tgt=batch_tgt,
+            clip_grad=clip_grad,
+            device=device,
+            use_bf16=use_bf16,
+            ds_engine=ds_engine,
+        )
         
         total_loss += loss.item()
                 
@@ -401,42 +452,82 @@ def train(
         "time": train_time
     }
 
+def train_step(
+    model,
+    opt,
+    batch_in,
+    batch_tgt,
+    clip_grad,
+    device,
+    use_bf16, 
+    ds_engine = None,
+):
+    if ds_engine is not None:
+        batch_in = batch_in.to(ds_engine.local_rank)
+        batch_tgt = batch_tgt.to(ds_engine.local_rank)
+        pred = ds_engine(batch_in) # TODO: aurora not support bf16, need a wrapper function
+        loss = next_step_loss(pred, batch_tgt)
+        ds_engine.backward(loss)
+        ds_engine.step()
+    else:
+        batch_in = batch_in.to(device)
+        batch_tgt = batch_tgt.to(device)
+        with (
+            torch.amp.autocast(
+                device_type="cuda",
+                dtype=torch.bfloat16,
+            )
+            if use_bf16
+            else contextlib.nullcontext()
+        ):
+            pred = model.forward(batch_in)
+            loss = next_step_loss(pred, batch_tgt)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
+            opt.step()
+    
+    return loss
 
 def train_with_validation(
     train_loader: DataLoader,
     val_loader: DataLoader,
     model,
     epochs: int = 100,
-    val_every: int = 100,
-    log_every: int = 10,
+    val_every: int = 5000,
+    log_every: int = 1000,
     lr: float = 3e-4,
     clip_grad: float = 1.0,
     device: str = "cuda",
     wandb_run = None,
     use_bf16: bool = True,
     ds_train_cfg: Optional[Dict] = None,
+    run_name: Optional[str] = 'small-model',
+    resume_checkpoint_path: Optional[str] = None,
 ):
     """
-    Training loop with periodic validation.
+    Training loop with periodic validation based on training steps.
+    Supports resuming from a checkpoint with same random seed and global_step.
     
     Args:
         train_loader: Training DataLoader
         val_loader: Validation DataLoader
         model: Model to train
-        steps: Number of training steps
+        epochs: Number of training epochs
         val_every: Validate every N steps
+        log_every: Log every N steps
         lr: Learning rate
         clip_grad: Gradient clipping value
         device: Device to run on
         wandb_run: Optional wandb run for logging
         use_bf16: Whether to use bfloat16 autocast
         ds_train_cfg: DeepSpeed configuration dictionary
+        run_name: Run name for checkpoint directory
+        resume_checkpoint_path: Path to checkpoint to resume from (optional)
     
     Returns:
-        Tuple[model, best_val_loss, best_checkpoint_path]
+        Tuple[model, best_val_loss, best_checkpoint_path, ds_engine]
     """
-    
-    # model.to(device)
     
     opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.05)
     ds_engine = None
@@ -452,63 +543,161 @@ def train_with_validation(
         print("Initialized DeepSpeed engine.")
         print("ZeRO enabled:", ds_engine.zero_optimization())
         print("ZeRO stage:", ds_engine.zero_optimization_stage())
+    
     best_val_loss = float('inf')
     best_ckpt_path = None
+    global_step = 0
+    start_epoch = 0
 
-    # Prepare checkpoint filename components
-    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-    run_name = None
-    try:
-        if wandb_run is not None:
-            run_name = getattr(wandb_run, 'name', None) or getattr(wandb_run, 'id', None)
-    except Exception:
-        pass
-    if run_name is None:
-        run_name = 'no-wandb'
-    ckpt_dir = '/pscratch/sd/g/gzhao27/OFM/checkpoints'
+    # Prepare checkpoint directory
+    ckpt_dir = Path(__file__).resolve().parents[2] / f'checkpoints/{run_name}'
     os.makedirs(ckpt_dir, exist_ok=True)
-    ckpt_filename = f"{ts}_{run_name}_best_model.pt"
-    ckpt_fullpath = os.path.join(ckpt_dir, ckpt_filename)
     
-    for step in range(epochs):
-        # Reset CUDA peak memory stats at the start of each step for clearer per-step max values
-        torch.cuda.reset_peak_memory_stats()
-        # Training step
-        train_loader.sampler.set_epoch(step)
-        train_metrics = train(
-            loader=train_loader,
-            model=model,
-            optimizer=opt,
-            clip_grad=clip_grad,
-            device=device,
-            wandb_run=wandb_run,
-            use_bf16=use_bf16,
-            step=step,
-            ds_engine=ds_engine,
+    # Load checkpoint if resume path is provided
+    if resume_checkpoint_path is not None and os.path.exists(resume_checkpoint_path):
+        if _is_rank_zero():
+            print(f"Loading checkpoint from: {resume_checkpoint_path}")
+        
+        _, client_state = ds_engine.load_checkpoint(
+            resume_checkpoint_path,
+            load_optimizer_states=True,
+            load_lr_scheduler_states=False,
         )
         
-        print(f"step {step} | train loss {train_metrics['loss']:.4f}")
+        if client_state is not None:
+            global_step = client_state.get('global_step', 0)
+            start_epoch = client_state.get('epoch', 0)
+            best_val_loss = client_state.get('best_val_loss', float('inf'))
+            
+            if _is_rank_zero():
+                print(f"Resumed from checkpoint: global_step={global_step}, epoch={start_epoch}, best_val_loss={best_val_loss:.4f}")
+        else:
+            raise ValueError("No client_state found in the checkpoint to resume training state.")
+        # Restore random seed for reproducibility
+        torch.manual_seed(global_step)
+        np.random.seed(global_step)
+    
+    for step in range(start_epoch, epochs):
+        if hasattr(train_loader, 'sampler') and hasattr(train_loader.sampler, 'set_epoch'):
+            train_loader.sampler.set_epoch(step)
         
-        # Periodic validation (every val_every) and always validate at the final step
-        is_periodic = (step % val_every == 0 and step > 0)
-        is_final = (step == epochs - 1)
-        if is_periodic or is_final:
-            val_metrics = validate(
-                loader=val_loader,
+        if ds_engine is not None:
+            ds_engine.train()
+        else:
+            model.train()
+            model.to(device)
+        
+        log_loss = 0.0
+        log_steps = 0
+        # log_flops = 0.0
+        log_time = 0.0
+        
+        for batch_idx, (batch_in, batch_tgt) in enumerate(train_loader):
+            
+            if global_step % log_every == 0:
+                torch.cuda.reset_peak_memory_stats()
+            
+            start_time = time.time()
+            
+            # # Profile FLOPs for this step
+            # prof.start_profile()
+            
+            loss = train_step(
                 model=model,
+                opt=opt,
+                batch_in=batch_in,
+                batch_tgt=batch_tgt,
+                clip_grad=clip_grad,
                 device=device,
-                wandb_run=wandb_run,
                 use_bf16=use_bf16,
-                step=step,
                 ds_engine=ds_engine,
             )
             
-            # Save best model
-            if val_metrics["loss"] < best_val_loss:
-                best_val_loss = val_metrics["loss"]
-                print(f"New best validation loss: {best_val_loss:.4f}")
-                torch.save(model.state_dict(), ckpt_fullpath)
-                best_ckpt_path = ckpt_fullpath
-                print(f"Saved best model to: {best_ckpt_path}")
+            # prof.stop_profile()
+            # step_flops = prof.get_total_flops()
+            step_time = time.time() - start_time
+            
+            step_loss = loss.item()
+            log_loss += step_loss
+            log_steps += 1
+            global_step += 1    
+            # total_flops_global += step_flops
+            # log_flops += step_flops
+            log_time += step_time
+            
+            if global_step % log_every == 0:
+                avg_loss = log_loss / log_steps
+                # avg_flops = log_flops / log_steps
+                # flops_per_sec = log_flops / log_time
+                avg_time = log_time / log_steps
+                print(
+                    f"step {global_step} | step loss {step_loss:.4f} | avg loss {avg_loss:.4f} | avg time {avg_time:.2f}s"
+                )
+                log_loss = 0.0
+                log_steps = 0
+                log_time = 0.0
+                # log_flops = 0.0
+                
+                if wandb_run is not None:
+                    log_dict = {
+                        "train/step_loss": step_loss,
+                        "train/avg_loss": avg_loss,
+                        "train/avg_time": avg_time,
+                    }
+                    # Add CUDA mem stats if available
+                    if torch.cuda.is_available():
+                        log_dict["train/mem_alloc_gb"] = float(torch.cuda.memory_allocated() / 1e9)
+                        log_dict["train/mem_reserved_gb"] = float(torch.cuda.memory_reserved() / 1e9)
+                        log_dict["train/mem_max_alloc_gb"] = float(torch.cuda.max_memory_allocated() / 1e9)
+                    wandb_run.log(log_dict, step=global_step)
+            
+            if global_step % val_every == 0 or (batch_idx == len(train_loader) - 1 and step == epochs - 1):
+                val_metrics = validate(
+                    loader=val_loader,
+                    model=model,
+                    device=device,
+                    wandb_run=wandb_run,
+                    use_bf16=use_bf16,
+                    step=global_step,
+                    ds_engine=ds_engine,
+                )
+                
+                # Save checkpoint with state info for resuming
+                ds_engine.save_checkpoint(
+                    ckpt_dir,
+                    tag=f"global_step{global_step}",
+                    client_state={
+                        'global_step': global_step,
+                        'epoch': step,
+                        'best_val_loss': best_val_loss,
+                    }
+                )
+                
+                # Save best model
+                if val_metrics["loss"] < best_val_loss:
+                    best_val_loss = val_metrics["loss"]
+                    print(f"New best validation loss: {best_val_loss:.4f}")
+                    ds_engine.save_checkpoint(
+                        ckpt_dir,
+                        tag="best_model",
+                        client_state={
+                            'global_step': global_step,
+                            'epoch': step,
+                            'best_val_loss': best_val_loss,
+                        }
+                    )
+                    best_ckpt_path = ckpt_dir / "best_model"
+                
+                if ds_engine is not None:
+                    ds_engine.train()
+                else:
+                    model.train()
+        
+        # avg_flops_per_sec = total_flops_global / (global_step * (step_time if step_time > 0 else 1.0)) if global_step > 0 else 0.0
+        # print(f"Epoch {step} completed | avg train loss {avg_log_loss:.4f} | total FLOPs {total_flops_global:.2e} | avg FLOPs/sec {avg_flops_per_sec:.2e}")
+    # prof.end_profile()
+    print(f"\n=== Training Complete ===")
+    # print(f"Total FLOPs: {total_flops_global:.2e}")
+    print(f"Total global steps: {global_step}")
     
-    return model, best_val_loss, best_ckpt_path, ds_engine
+    return model, best_val_loss, ckpt_dir, ds_engine

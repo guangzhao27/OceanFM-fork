@@ -241,7 +241,7 @@ class XarrayNextStep(Dataset):
         ocean_mask_2d_path: str = "/pscratch/sd/g/gzhao27/OFM/data/sos_mask_time0.nc",
         ocean_mask_3d_path: str = "/pscratch/sd/g/gzhao27/OFM/data/so_mask_time0.nc",
         normalise_inputs: bool = True,
-        normalise_targets: bool = False,
+        normalise_targets: bool = True,
         static_cache: Optional[Dict[str, Dict[str, np.ndarray]]] = None,
         file_key: Optional[str] = None,      # used to index static_cache
     ):
@@ -487,7 +487,7 @@ class XarrayNextStepFromPath(XarrayNextStep):
         ocean_mask_2d_path: str,
         ocean_mask_3d_path: str,
         normalise_inputs: bool = True,
-        normalise_targets: bool = False,
+        normalise_targets: bool = True,
         static_cache: Optional[Dict[str, Dict[str, np.ndarray]]] = None,
         file_key: Optional[str] = None,
         decode_times: bool = False,
@@ -563,7 +563,7 @@ class MultiXarrayNextStep(Dataset):
         ocean_mask_2d_path: str,
         ocean_mask_3d_path: str,
         normalise_inputs: Optional[bool] = True,
-        normalise_targets: Optional[bool] = False,
+        normalise_targets: Optional[bool] = True,
         static_cache: Optional[Dict[str, Dict[str, np.ndarray]]] = None,
         decode_times: Optional[bool] = False,
         lat_ascending: Optional[bool] = False,
@@ -742,7 +742,7 @@ def main():
     xarraydata = XarrayNextStep(
         ds, cfg,
         external_stats_2d={}, external_stats_3d={},
-        normalise_inputs=True, normalise_targets=False,
+        normalise_inputs=True, normalise_targets=True,
     )
     print(f"Dataset length (single file): {len(xarraydata)}")
 
@@ -762,7 +762,7 @@ def main():
     multi_ds = MultiXarrayNextStep(
         multi_paths, cfg,
         external_stats_2d={}, external_stats_3d={},
-        normalise_inputs=True, normalise_targets=False,
+        normalise_inputs=True, normalise_targets=True,
         use_zarr_if_available=False,
     )
     print(f"Dataset length (multi-file epoch): {len(multi_ds)}")

@@ -52,6 +52,8 @@ notebook test: /pscratch/sd/g/gzhao27/OFM/notebooks
 4. aurora not support bf16, need a wrapper function, context: /pscratch/sd/g/gzhao27/OFM/src/train/aurora_train.py
 
 
+# check slurm 
+
 # Error of regridding:
 
 ## mismatch:
@@ -142,19 +144,10 @@ TOFINISH:
 test models with ds_engine instead of single model 
 During training (all ranks):
 
-# inside training loop
-if global_step % save_every == 0:
-    ds_engine.save_checkpoint(checkpoint_dir, tag=f"global_step{global_step}")
 
+to finish:
+check how we reduce multiple gpu into single value
+flops profiler, this is tricky, record the flops of forward or backward??
+continue training
+Data loading is actually a bottle-neck now
 
-(DeepSpeed writes ZeRO-style checkpoint files.)
-
-After training: create consolidated fp32 checkpoint (run on multi-rank job but write only on rank 0):
-
-from deepspeed.utils.zero_to_fp32 import get_fp32_state_dict_from_zero_checkpoint
-if is_rank_zero():
-    sd = get_fp32_state_dict_from_zero_checkpoint(checkpoint_dir, tag=f"global_step{global_step}")
-    torch.save(sd, "/path/to/consolidated_fp32.pt")
-
-
-47852008 check the batch run result
