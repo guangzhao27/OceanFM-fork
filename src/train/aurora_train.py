@@ -83,6 +83,7 @@ def validate(
     final_test: bool = False,
     save_predictions: bool = False,
     hold_out: bool = False,
+    exclude_vars: Optional[list] = None,
 ) -> Dict[str, float]:
     """
     Validation function with proper distributed training support.
@@ -111,7 +112,7 @@ def validate(
     else:
         model.eval()
         model.to(device)
-        use_autocast = use_bf16 and device is not None and device.startswith("cuda") and torch.cuda.is_available()
+        use_autocast = False
         current_device = device
     
     total_loss = 0.0
@@ -123,13 +124,13 @@ def validate(
     targets = [] if save_predictions else None
     
     with torch.no_grad():
-        for batch_in, batch_tgt in loader:
+        for i, (batch_in, batch_tgt) in enumerate(loader):
             if ds_engine is not None:
                 batch_in = batch_in.to(current_device)
                 batch_tgt = batch_tgt.to(current_device)
                 pred = ds_engine(batch_in)
-                loss = next_step_loss(pred, batch_tgt)
-                metrics = next_step_metrics(pred, batch_tgt)
+                loss = next_step_loss(pred, batch_tgt, exclude_vars=exclude_vars)
+                metrics = next_step_metrics(pred, batch_tgt, exclude_vars=exclude_vars)
                 
             else:
                 batch_in = batch_in.to(device)
@@ -137,8 +138,8 @@ def validate(
                 
                 with torch.amp.autocast(device_type='cuda', dtype=torch.bfloat16) if use_autocast else contextlib.nullcontext():
                     pred = model.forward(batch_in)
-                    loss = next_step_loss(pred, batch_tgt)
-                    metrics = next_step_metrics(pred, batch_tgt)
+                    loss = next_step_loss(pred, batch_tgt, exclude_vars=exclude_vars)
+                    metrics = next_step_metrics(pred, batch_tgt, exclude_vars=exclude_vars)
             
             total_loss += loss.item()
             num_batches += 1
@@ -150,8 +151,10 @@ def validate(
                 results[k] += v
             
             if save_predictions:
-                predictions.append(pred.cpu())
-                targets.append(batch_tgt.cpu())
+                if i == 0 and _is_rank_zero():
+                    import pickle
+                    with open(f'/sdcc/u/gzhao/scratch/OFM/OceanFM/prediction_debug{i}_test{final_test}_hold_out{hold_out}.pkl', 'wb') as f:
+                        pickle.dump({'pred': pred.to('cpu'), 'target': batch_tgt.to('cpu')}, f)
     
     # Synchronize metrics across all GPUs
     if dist.is_initialized():
@@ -461,12 +464,13 @@ def train_step(
     device,
     use_bf16, 
     ds_engine = None,
+    exclude_vars = None,
 ):
     if ds_engine is not None:
         batch_in = batch_in.to(ds_engine.local_rank)
         batch_tgt = batch_tgt.to(ds_engine.local_rank)
         pred = ds_engine(batch_in) # TODO: aurora not support bf16, need a wrapper function
-        loss = next_step_loss(pred, batch_tgt)
+        loss = next_step_loss(pred, batch_tgt, exclude_vars=exclude_vars)
         ds_engine.backward(loss)
         ds_engine.step()
     else:
@@ -481,7 +485,7 @@ def train_step(
             else contextlib.nullcontext()
         ):
             pred = model.forward(batch_in)
-            loss = next_step_loss(pred, batch_tgt)
+            loss = next_step_loss(pred, batch_tgt, exclude_vars=exclude_vars)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
@@ -504,6 +508,8 @@ def train_with_validation(
     ds_train_cfg: Optional[Dict] = None,
     run_name: Optional[str] = 'small-model',
     resume_checkpoint_path: Optional[str] = None,
+    validate_only: bool = False,
+    exclude_vars: Optional[list] = None,
 ):
     """
     Training loop with periodic validation based on training steps.
@@ -577,6 +583,22 @@ def train_with_validation(
         torch.manual_seed(global_step)
         np.random.seed(global_step)
     
+    if validate_only:
+        val_metrics = validate(
+            loader=val_loader,
+            model=model,
+            device=device,
+            wandb_run=wandb_run,
+            use_bf16=use_bf16,
+            step=global_step,
+            ds_engine=ds_engine,
+            final_test=False,
+            save_predictions=True,
+        )
+        # how to save val_metrics['predictions']
+        print("val_metrics loss:", val_metrics["loss"])
+        return model, val_metrics["loss"], ckpt_dir, ds_engine
+    
     for step in range(start_epoch, epochs):
         if hasattr(train_loader, 'sampler') and hasattr(train_loader.sampler, 'set_epoch'):
             train_loader.sampler.set_epoch(step)
@@ -611,6 +633,7 @@ def train_with_validation(
                 device=device,
                 use_bf16=use_bf16,
                 ds_engine=ds_engine,
+                exclude_vars=exclude_vars,
             )
             
             # prof.stop_profile()

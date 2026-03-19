@@ -12,3 +12,5 @@ __pycache__/
 data_processing/test.sh
 outputs/*
 readme.txt
+/logs/*
+*.log

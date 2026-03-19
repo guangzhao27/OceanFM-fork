@@ -3,6 +3,26 @@ The first Ocean Foundation Model with CMIP6
 
 ![Ocean Foundation Model Logo](https://github.com/SciDAC-ImPACTS/OceanFM/blob/main/ofm.png)
 
+## use screen
+screen -ls
+
+- build 
+screen -S job_monitor
+
+- reattach
+screen -d -r job_monitor
+screen -r job_monitor 
+
+- quit
+screen -X -S job_monitor quit
+
+## IC2
+conda activate /sdcc/u/gzhao/scratch/conda/OFM
+local run: /sdcc/u/gzhao/scratch/OFM/OceanFM/scripts/IC2/test_jobs_local_salloc.sh
+multiple node sbatch training: /sdcc/u/gzhao/scratch/OFM/OceanFM/scripts/IC2/submit_jobs.sh
+
+batch Parameters: surf_vars, static_vars, atmos_vars, metadata
+
 # DeepSpeed Command
 
 Single GPU run: python scirpts/ds_toy_train.py
@@ -47,12 +67,10 @@ notebook test: /pscratch/sd/g/gzhao27/OFM/notebooks
 /pscratch/sd/g/gzhao27/OFM/data_processing/data_processing_readme.txt 
 
 # TODO:
-1. automatically switch among different model size within the config
 3. in data processing combine 2d vaiables to .nc files, autocheck if the variable included in the combined.nc
 4. aurora not support bf16, need a wrapper function, context: /pscratch/sd/g/gzhao27/OFM/src/train/aurora_train.py
 
 
-# check slurm 
 
 # Error of regridding:
 
@@ -150,4 +168,8 @@ check how we reduce multiple gpu into single value
 flops profiler, this is tricky, record the flops of forward or backward??
 continue training
 Data loading is actually a bottle-neck now
+
+continue training didn't save optimizer state
+
+
 

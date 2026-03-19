@@ -150,6 +150,8 @@ def main(cfg: DictConfig):
         ds_train_cfg=train_cfg.deepspeed,
         run_name=cfg.wandb.run_name,
         resume_checkpoint_path=getattr(train_cfg, 'resume_checkpoint_path', None),
+        validate_only=getattr(train_cfg, 'validate_only', False),
+        exclude_vars=xcfg.get('exclude_vars_from_loss', None),
     )
     print('training done. best val loss:', best_val)
     if ckpt_dir and is_rank_zero():
@@ -178,7 +180,7 @@ def main(cfg: DictConfig):
         wandb_run=wandb_run,
         use_bf16=True,
         final_test=True,
-        save_predictions=False,
+        save_predictions=getattr(train_cfg, 'validate_only', False),
         ds_engine=ds_engine,
     )
     print(f"Test metrics: {test_metrics}")
@@ -240,7 +242,7 @@ def main(cfg: DictConfig):
             device="cuda",
             wandb_run=wandb_run,
             use_bf16=True,
-            save_predictions=False,
+            save_predictions=getattr(train_cfg, 'validate_only', False),
             final_test=True,
             hold_out=True,
             ds_engine=ds_engine,

@@ -1,12 +1,4 @@
-#!/bin/bash
-#SBATCH -p csi
-#SBATCH -t 10:00:00
-#SBATCH --account csiml
-#SBATCH --nodes 2
-#SBATCH --ntasks-per-node 1
-#SBATCH --qos csi
-#SBATCH --gres=gpu:4
-#SBATCH --reservation=rs0
+# salloc --account=csiml -p csi -q csi --gres=gpu:2  --cpus-per-task=1 -t 01:00:00 -n 2
 
 cd /sdcc/u/gzhao/scratch/OFM/OceanFM
 source ~/.bashrc
@@ -34,7 +26,7 @@ echo "========================================"
 
 RUN_NAME="wmb_$(date +%Y%m%d_%H%M%S)_$(hostname)_${SLURM_JOB_ID:-nojid}"
 echo "Run name: $RUN_NAME"
-N=4
+N=2
 BASE="/sdcc/u/gzhao/scratch/OFM/zarr_files_with_wind"
 TRAIN_LIST=$BASE/train_file_list.txt
 TEST_LIST=$BASE/test_file_list.txt
@@ -45,23 +37,26 @@ TEST_FILES=$(sed "s|^|\"$BASE/|" $TEST_LIST | sed 's|$|"|' | paste -sd, -)
 echo TEST_FILES: $TEST_FILES
 wandb offline
 # Run local launcher
-python scripts/inspect_batch.py \
+deepspeed scripts/ds_multi_file_train.py \
     xarray.external_stats_path="$BASE/averaged_summary_statistics.nc" \
     xarray.ocean_mask_2d_path="$BASE/2d_land_mask.nc" \
     xarray.ocean_mask_3d_path="$BASE/3d_land_mask.nc" \
     "xarray.data_paths=[$TRAIN_FILES]" \
     "xarray.heldout_test_path=[$TEST_FILES]" \
-    training.batch_size=16 \
-    aurora_model.stage=XS \
+    training.batch_size=1 \
+    xarray.train_frac=0.01 \
+    xarray.val_frac=0.01 \
+    aurora_model.stage=XXXS \
     training.epochs=1 \
-    training.val_every=100 \
-    training.log_every=50 \
+    training.val_every=20 \
+    training.log_every=1 \
     wandb.run_name=$RUN_NAME \
-    xarray.train_frac=0.8 \
-    xarray.val_frac=0.1 \
+    wandb.enabled=false \
     xarray.normalise_inputs=true \
     xarray.normalise_targets=false \
     training.sampling_rate=0.2 \
+    training.resume_checkpoint_path=null \
+    xarray.exclude_vars_from_loss=["sosstsst","sosstsst","sosstsst","sosstsst"] \
 
 
 # python scripts/ds_multi_file_train.py \
