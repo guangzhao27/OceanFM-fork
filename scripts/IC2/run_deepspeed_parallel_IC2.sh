@@ -6,18 +6,19 @@
 #SBATCH --ntasks-per-node 1
 #SBATCH --qos csi
 #SBATCH --gres=gpu:4
-#SBATCH --reservation=rs0
+#SBATCH --nodelist=amphost[003-004]
 
 cd /sdcc/u/gzhao/scratch/OFM/OceanFM
 source ~/.bashrc
 conda activate /sdcc/u/gzhao/scratch/conda/OFM
-
 
 model_stage=$1 # XS, S, M
 lr=$2
 N=$3 # 4, 9, 14
 project_name=$4
 resume_checkpoint_path=$5
+epochs=$6
+run_name=$7 # Run name passed from submit_jobs.sh
 
 # PyTorch memory optimization
 export PYTORCH_CUDA_ALLOC_CONF="max_split_size_mb:128,expandable_segments:True"
@@ -47,10 +48,8 @@ export MASTER_PORT=29500
 
 echo "MASTER_ADDR = $MASTER_ADDR"
 echo "MASTER_PORT = $MASTER_PORT"
-
-
-RUN_NAME="wmb_$(date +%Y%m%d_%H%M%S)_${model_stage}_${lr}_${N}_${SLURM_JOB_ID:-nojid}"
-echo "Run name: $RUN_NAME"
+echo "Run name: $run_name"
+echo ""
 
 BASE="/sdcc/u/gzhao/scratch/OFM/zarr_files_with_wind"
 TRAIN_LIST=$BASE/train_file_list.txt
@@ -80,15 +79,17 @@ srun --ntasks=$NUM_NODES \
             aurora_model.stage=$model_stage \
             training.batch_size=16 \
             training.lr=$lr \
-            training.epochs=5 \
+            training.epochs=$epochs \
             training.val_every=2000 \
             training.log_every=50 \
-            wandb.run_name=$RUN_NAME \
+            wandb.run_name=$run_name \
             wandb.project=$project_name \
             xarray.normalise_inputs=true \
             xarray.normalise_targets=true \
             training.resume_checkpoint_path=$resume_checkpoint_path \
             
+
+train_exit_code=$?
 
 
 # srun --ntasks=8 \
@@ -104,6 +105,13 @@ srun --ntasks=$NUM_NODES \
 #     scripts/ds_toy_train.py
 # '
 
-echo "========================================"
-echo "Training completed"
-echo "========================================"
+if [ $train_exit_code -eq 0 ]; then
+  echo "========================================"
+  echo "Training completed"
+  echo "========================================"
+else
+  echo "========================================"
+  echo "Training failed with exit code: $train_exit_code"
+  echo "========================================"
+  exit $train_exit_code
+fi

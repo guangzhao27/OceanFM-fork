@@ -15,3 +15,5 @@ readme.txt
 *.pdf
 *.png
 *.gitignore
+/logs/*
+*.log

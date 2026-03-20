@@ -5,6 +5,7 @@ xarray:
   var_2d_names: ['tos', 'sos', 'zos', 'uas', 'vas', 'sithick', 'siconc']
   var_3d_names: ['thetao', 'so', 'uo', 'vo']
   static_names: ['ocean_mask_2d']
+  exclude_vars_from_loss: ['uas', 'vas']  # Variables to exclude from loss calculation
   ocean_mask_2d_path: "/pscratch/sd/g/gzhao27/OFM/data/sos_mask_time0.nc"
   ocean_mask_3d_path: "/pscratch/sd/g/gzhao27/OFM/data/so_mask_time0.nc"
   external_stats_path: "/pscratch/sd/g/gzhao27/OFM/data/summary_statistics.nc"
@@ -120,6 +121,7 @@ model_stages:
     max_history_size: 2
 
 training:
+  validate_only: false
   epochs: 20
   val_every: 100  # Validate every N training steps (not epochs)
   log_every: 10  # Log training metrics every N training steps

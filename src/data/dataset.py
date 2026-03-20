@@ -272,13 +272,13 @@ class XarrayNextStep(Dataset):
         var_3d_present, var_3d_missing = _partition_vars(ds, cfg.var_3d_names)
         self.var_2d_names = var_2d_present
         self.var_3d_names = var_3d_present
-        if var_3d_missing or var_2d_missing:
-            import warnings
-            warnings.warn(
-                f"[XarrayNextStep] Missing variables — "
-                f"2d: {var_2d_missing or 'none'}, 3d: {var_3d_missing or 'none'}. "
-                f"Continuing with existing variables only."
-            )
+        # if var_3d_missing or var_2d_missing:
+        # import warnings
+        print(
+            f"[XarrayNextStep] Presenting variables — "
+            f"2d: {var_2d_present or 'none'}, 3d: {var_3d_present or 'none'}. "
+            f"Continuing with existing variables only."
+        )
 
         # --- time window (center-index convention)
         self.nt = ds.sizes[self.time_name]
@@ -462,7 +462,6 @@ class XarrayNextStep(Dataset):
                        lon=torch.from_numpy(self.lon_np),
                        time=(time_target,),
                        levels=self.levels)
-
         inp = dict(var_2ds=var_2d_in, var_3ds=var_3d_in, static_vars=static_in, metadata=meta_in)
         tgt = dict(var_2ds=var_2d_tgt, var_3ds=var_3d_tgt, static_vars=static_in, metadata=meta_tg)
         return inp, tgt

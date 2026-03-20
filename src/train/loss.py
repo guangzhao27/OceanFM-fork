@@ -39,17 +39,25 @@ def mse_ignore_nan(pred: torch.Tensor, tgt: torch.Tensor, dim=None):
     # denom = mask.sum(dim=dim).clamp_min(1)
     return diff2.sum(dim=dim) / denom
 
-def next_step_loss(pred: Batch, tgt: Batch,) -> torch.Tensor:
+def next_step_loss(pred: Batch, tgt: Batch, exclude_vars=None) -> torch.Tensor:
     """
     pred/tgt follow Aurora's output format:
       - surf: (B, 1, H, W)
       - atmos: (B, 1, C, H, W)
+    
+    Args:
+        exclude_vars: list of variable names to exclude from loss calculation
     """
+    if exclude_vars is None:
+        exclude_vars = []
+    
     loss = pred.surf_vars[next(iter(pred.surf_vars))].new_tensor(0.0)
     loss = 0.0
 
     # Surface variables
     for name, p in pred.surf_vars.items():
+        if name in exclude_vars:
+            continue
         t = tgt.surf_vars[name]
         # average over spatial dims (H,W)
         l = mse_ignore_nan(p, t, dim=(-2, -1)).mean()  
@@ -57,6 +65,8 @@ def next_step_loss(pred: Batch, tgt: Batch,) -> torch.Tensor:
 
     # Atmospheric variables (avg over levels AND space)
     for name, p in pred.atmos_vars.items():
+        if name in exclude_vars:
+            continue
         t = tgt.atmos_vars[name]
         l = mse_ignore_nan(p, t, dim=(-3, -2, -1)).mean()
         loss = loss + l
@@ -88,10 +98,21 @@ def rel_mse_ignore_nan(pred: torch.Tensor, tgt: torch.Tensor, dim=None):
     # Avoid divide by zero
     return mse / mean_sq_tgt.clamp_min(1e-6)
 
-def next_step_metrics(pred: Batch, tgt: Batch,) -> dict:
+def next_step_metrics(pred: Batch, tgt: Batch, exclude_vars=None) -> dict:
+    """
+    Calculate metrics for prediction vs target.
+    
+    Args:
+        exclude_vars: list of variable names to exclude from metrics calculation
+    """
+    if exclude_vars is None:
+        exclude_vars = []
+    
     metrics = {}
     # Surface variables
     for name, p in pred.surf_vars.items():
+        if name in exclude_vars:
+            continue
         t = tgt.surf_vars[name]
         # MAE calculation remains the same
         mae = mae_ignore_nan(p, t, dim=(-2, -1)).mean()
@@ -102,6 +123,8 @@ def next_step_metrics(pred: Batch, tgt: Batch,) -> dict:
 
     # Atmospheric variables (avg over levels AND space)
     for name, p in pred.atmos_vars.items():
+        if name in exclude_vars:
+            continue
         t = tgt.atmos_vars[name]
         # MAE calculation remains the same
         mae = mae_ignore_nan(p, t, dim=(-3, -2, -1)).mean()
