@@ -1,15 +1,18 @@
 #!/bin/bash
-#SBATCH --qos=regular
-#SBATCH --time=12:00:00
-#SBATCH --nodes=4
-#SBATCH --ntasks-per-node=4
+#SBATCH --qos=premium
+#SBATCH --time=0:15:00
 #SBATCH --constraint=gpu
-#SBATCH --gpus-per-node=4
 #SBATCH --account=m4259_g
 
 cd /pscratch/sd/g/gzhao27/OFM
 source ~/anaconda3/etc/profile.d/conda.sh
 conda activate OFM
+
+model_stage=L # XS, S, M
+lr=5e-4
+N=14 # 4, 9, 14
+project_name=OFM_deepspeed_test
+resume_checkpoint_path=null
 
 # PyTorch memory optimization
 export PYTORCH_CUDA_ALLOC_CONF="max_split_size_mb:128,expandable_segments:True"
@@ -51,18 +54,29 @@ srun --ntasks=$NUM_NODES \
      --ntasks-per-node=1 \
      torchrun \
          --nnodes=$NUM_NODES \
-         --nproc_per_node=4 \
+         --nproc_per_node=$NUM_GPUS \
          --rdzv_backend=c10d \
          --rdzv_endpoint=$MASTER_ADDR:$MASTER_PORT \
          scripts/ds_multi_file_train.py \
-            xarray.external_stats_path="/global/cfs/cdirs/m4259/OFM/OMIP_new/zarr_files_with_wind/averaged_summary_statistics.nc" \
-            xarray.ocean_mask_2d_path="/global/cfs/cdirs/m4259/OFM/OMIP_new/zarr_files_with_wind/2d_land_mask.nc" \
-            xarray.ocean_mask_3d_path="/global/cfs/cdirs/m4259/OFM/OMIP_new/zarr_files_with_wind/3d_land_mask.nc" \
+            xarray.external_stats_path="$BASE/averaged_summary_statistics.nc" \
+            xarray.ocean_mask_2d_path="$BASE/2d_land_mask.nc" \
+            xarray.ocean_mask_3d_path="$BASE/3d_land_mask.nc" \
             "xarray.data_paths=[$TRAIN_FILES]" \
             "xarray.heldout_test_path=[$TEST_FILES]" \
-            training.batch_size=16 \
-            aurora_model.stage=XS \
-            training.epochs=1
+            xarray.train_frac=0.8 \
+            xarray.val_frac=0.1 \
+            aurora_model.stage=$model_stage \
+            training.batch_size=1 \
+            training.lr=$lr \
+            training.epochs=5 \
+            training.val_every=2000 \
+            training.log_every=50 \
+            wandb.run_name=$RUN_NAME \
+            wandb.project=$project_name \
+            wandb.enabled=false \
+            xarray.normalise_inputs=true \
+            xarray.normalise_targets=true \
+            training.resume_checkpoint_path=$resume_checkpoint_path \
 
 
 # srun --ntasks=8 \
