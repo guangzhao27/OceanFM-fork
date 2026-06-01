@@ -28,14 +28,15 @@ def load_external_stats_from_summary(cfg, summary_ds):
     """
 
     def _level_key(var: str, level_val):
+        """Match Aurora's level_to_str: round to 3 decimals, use int if whole, replace '.' with '_'."""
         try:
-            lv_float = float(level_val)
-            if lv_float.is_integer():
+            lv_float = round(float(level_val), 3)
+            if lv_float % 1 == 0:
                 level_str = str(int(lv_float))
             else:
-                level_str = str(lv_float)
+                level_str = str(lv_float).replace(".", "_")
         except Exception:
-            level_str = str(level_val)
+            level_str = str(level_val).replace(".", "_")
         return f"{var}_{level_str}"
 
     def aurora_stats_update(var_2d_dict, var_3d_dict, static_dict, levels):

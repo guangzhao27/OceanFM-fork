@@ -12,6 +12,9 @@ __pycache__/
 data_processing/test.sh
 outputs/*
 readme.txt
+*.pdf
+*.png
 /logs/*
 *.log
-.github/*
+.github/
+CLAUDE.md
