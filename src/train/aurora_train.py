@@ -466,6 +466,7 @@ def train_step(
     ds_engine = None,
     exclude_vars = None,
 ):
+    print(ds_engine)
     if ds_engine is not None:
         batch_in = batch_in.to(ds_engine.local_rank)
         batch_tgt = batch_tgt.to(ds_engine.local_rank)
@@ -600,6 +601,7 @@ def train_with_validation(
         return model, val_metrics["loss"], ckpt_dir, ds_engine
     
     for step in range(start_epoch, epochs):
+        print(step)
         if hasattr(train_loader, 'sampler') and hasattr(train_loader.sampler, 'set_epoch'):
             train_loader.sampler.set_epoch(step)
         
@@ -623,7 +625,7 @@ def train_with_validation(
             
             # # Profile FLOPs for this step
             # prof.start_profile()
-            
+            print('start train step')
             loss = train_step(
                 model=model,
                 opt=opt,

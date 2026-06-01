@@ -1,0 +1,170 @@
+hydra:
+  job:
+    chdir: false
+
+xarray:
+  # GLORYS surface (2D) variables
+  var_2d_names: ['zos', 'mlotst', 'bottomT', 'sithick', 'siconc', 'usi', 'vsi',
+                 # ERA5 variables (2D)
+                 'd2m', 'ro', 'ssrd', 'strd', 't2m', 'tp', 'u10', 'v10']
+  # GLORYS volumetric (3D) variables
+  var_3d_names: ['thetao', 'so', 'uo', 'vo']
+  static_names: ['ocean_mask_2d']
+  # ERA5 vars are auxiliary forcing; exclude from loss so the model is only
+  # penalized on its ocean state predictions.
+  exclude_vars_from_loss: ['d2m', 'ro', 'ssrd', 'strd', 't2m', 'tp', 'u10', 'v10']
+
+  # --- Paths (override via CLI or SLURM wrapper) ---
+  zarr_dir: "/global/cfs/cdirs/m4259/OFM/ERA5_GLORY"
+  zarr_pattern: "era5_glorys_{year}.zarr"
+  # Years to use for training + evaluation; adjust after all zarrs are built.
+  train_years: [1993, 1994, 1995, 1996, 1997, 1998, 1999, 2000,
+                2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008,
+                2009, 2010, 2011, 2012, 2013, 2014, 2015, 2016]
+  val_years:   [2017, 2018, 2019]
+  test_years:  [2020, 2021, 2022]
+
+  external_stats_path: "/global/cfs/cdirs/m4259/OFM/ERA5_GLORY/era5_glorys_stats.nc"
+  ocean_mask_2d_path:  "/pscratch/sd/g/gzhao27/glorys_data/glorys_dummy_2d_mask.nc"
+  ocean_mask_3d_path:  "/pscratch/sd/g/gzhao27/glorys_data/glorys_dummy_3d_mask.nc"
+
+  # Dimension name candidates — depth first so it matches GLORYS zarr
+  time_dim_candidates:  ['time', 'valid_time', 'datetime', 'step']
+  lat_dim_candidates:   ['lat', 'latitude', 'y']
+  lon_dim_candidates:   ['lon', 'longitude', 'x']
+  level_dim_candidates: ['depth', 'level', 'lev', 'plev', 'isobaricInhPa']
+
+  # GLORYS has 50 depth levels
+  level_num: 50
+
+  # Temporal window
+  history: 2
+  horizon: 1
+  step: 1
+
+  normalise_inputs:  true
+  normalise_targets: true
+
+  heldout_test_path: null
+
+aurora_model:
+  stage: S
+
+# Model stage configurations (mirrors glorys_config.yaml)
+model_stages:
+  XXXS:
+    encoder_depths: [1, 1, 1]
+    decoder_depths: [1, 1, 1]
+    encoder_num_heads: [1, 1, 2]
+    decoder_num_heads: [2, 1, 1]
+    latent_levels: 4
+    patch_size: 4
+    embed_dim: 96
+    num_heads: 2
+    bf_16_mode: false
+    stabilise_time_agg: false
+    max_history_size: 2
+  XXS:
+    encoder_depths: [1, 1, 1]
+    decoder_depths: [1, 1, 1]
+    encoder_num_heads: [1, 2, 4]
+    decoder_num_heads: [4, 2, 1]
+    latent_levels: 4
+    patch_size: 4
+    embed_dim: 128
+    num_heads: 2
+    bf_16_mode: false
+    stabilise_time_agg: false
+    max_history_size: 2
+  XS:
+    encoder_depths: [1, 2, 1]
+    decoder_depths: [1, 2, 1]
+    encoder_num_heads: [2, 4, 8]
+    decoder_num_heads: [8, 4, 2]
+    latent_levels: 4
+    patch_size: 4
+    embed_dim: 192
+    num_heads: 4
+    bf_16_mode: false
+    stabilise_time_agg: false
+    max_history_size: 2
+  S:
+    encoder_depths: [2, 4, 2]
+    decoder_depths: [2, 4, 2]
+    encoder_num_heads: [4, 8, 16]
+    decoder_num_heads: [16, 8, 4]
+    latent_levels: 4
+    patch_size: 4
+    embed_dim: 256
+    num_heads: 8
+    bf_16_mode: false
+    stabilise_time_agg: false
+    max_history_size: 2
+  M:
+    encoder_depths: [4, 8, 4]
+    decoder_depths: [4, 8, 4]
+    encoder_num_heads: [6, 12, 24]
+    decoder_num_heads: [24, 12, 6]
+    latent_levels: 4
+    patch_size: 4
+    embed_dim: 384
+    num_heads: 16
+    bf_16_mode: false
+    stabilise_time_agg: false
+    max_history_size: 2
+  L:
+    encoder_depths: [6, 8, 10]
+    decoder_depths: [10, 8, 6]
+    encoder_num_heads: [8, 16, 32]
+    decoder_num_heads: [32, 16, 8]
+    latent_levels: 4
+    patch_size: 4
+    embed_dim: 512
+    num_heads: 16
+    bf_16_mode: false
+    stabilise_time_agg: false
+    max_history_size: 2
+
+training:
+  validate_only: false
+  epochs: 20
+  val_every: 2000
+  log_every: 50
+  lr: 5e-4
+  sampling_rate: 1.0
+  clip_grad: 1.0
+  batch_size: 4
+  num_workers: 0
+  use_bf16: true
+  use_small_model: false
+  resume_checkpoint_path: null
+  save_checkpoint_path: "./checkpoints"
+  deepspeed:
+    enabled: true
+    config:
+      train_micro_batch_size_per_gpu: 1
+      gradient_accumulation_steps: 1
+      gradient_clipping: 1.0
+      wall_clock_breakdown: false
+      bf16:
+        enabled: false
+      zero_optimization:
+        stage: 2
+        allgather_partitions: true
+        allgather_bucket_size: 2e8
+        overlap_comm: true
+        reduce_scatter: true
+        reduce_bucket_size: 2e8
+        contiguous_gradients: false
+        round_robin_gradients: true
+      zero_allow_untested_optimizer: true
+      steps_per_print: 10
+      dump_state: false
+
+tuning:
+  enabled: false
+
+wandb:
+  project: aurora-era5-glorys
+  run_name: era5_glorys_run
+  enabled: true

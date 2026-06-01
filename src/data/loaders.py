@@ -1,5 +1,7 @@
 from typing import Dict, Tuple, List, Optional
 from aurora import Batch, Metadata
+import glob as _glob
+import os as _os
 import torch
 from datetime import datetime, timedelta, timezone
 from torch.utils.data import Dataset, DataLoader, Subset
@@ -463,3 +465,189 @@ def build_toy_train_test_dataloaders(
         "val": val_loader,
         "test": test_loader,
     }
+
+
+# ---------------------------------------------------------------------------
+# GLORYS-specific helpers
+# ---------------------------------------------------------------------------
+
+def _get_glorys_file_list(glorys_root: str) -> List[str]:
+    """
+    Glob all daily GLORYS .nc files from YYYY/MM/ subdirectories under
+    *glorys_root*, returned in sorted (chronological) order.
+    """
+    root = glorys_root.rstrip("/")
+    files = sorted(_glob.glob(root + "/*/*/*nc"))
+    if not files:
+        files = sorted(_glob.glob(root + "/*/*.nc"))
+    return files
+
+
+def build_glorys_dataloaders(
+    glorys_root: str,
+    xcfg,
+    use_deepspeed: bool,
+    batch_size: int = 1,
+    num_workers: int = 0,
+    sampling_rate: float = 1.0,
+) -> Dict[str, DataLoader]:
+    """
+    Build train / val / test DataLoaders for GLORYS12 daily .nc files.
+
+    The full sorted file list is split into three contiguous temporal segments
+    using *xcfg.train_frac* and *xcfg.val_frac*.  A separate
+    GlorysFileSequenceDataset is instantiated for each split so that the LRU
+    file cache in each split does not interfere with the others.
+
+    The returned loaders use *collate_xarray_aurora*, so they are drop-in
+    replacements for the loaders built by build_train_val_test_dataloaders.
+    """
+    from .glorys_dataset import GlorysFileSequenceDataset
+
+    file_list = _get_glorys_file_list(glorys_root)
+    if not file_list:
+        raise FileNotFoundError(
+            f"No GLORYS .nc files found under: {glorys_root}"
+        )
+
+    N = len(file_list)
+    n_train = int(N * float(xcfg.train_frac))
+    n_val   = int(N * float(xcfg.val_frac))
+    n_test  = N - n_train - n_val
+
+    min_files = int(xcfg.history) + int(xcfg.horizon)
+    if n_train < min_files or n_val < min_files or n_test < min_files:
+        raise ValueError(
+            f"A split has fewer than {min_files} files needed for "
+            f"history={xcfg.history}, horizon={xcfg.horizon}. "
+            f"Got n_train={n_train}, n_val={n_val}, n_test={n_test}. "
+            f"Adjust train_frac / val_frac."
+        )
+
+    coarsen = int(getattr(xcfg, "spatial_coarsen_factor", 1))
+    common_kwargs = dict(
+        cfg=xcfg,
+        external_stats_path=str(xcfg.external_stats_path),
+        ocean_mask_2d_path=str(xcfg.ocean_mask_2d_path),
+        ocean_mask_3d_path=str(xcfg.ocean_mask_3d_path),
+        spatial_coarsen_factor=coarsen,
+        normalise_inputs=bool(getattr(xcfg, "normalise_inputs", True)),
+        normalise_targets=bool(getattr(xcfg, "normalise_targets", True)),
+    )
+
+    train_ds = GlorysFileSequenceDataset(file_list[:n_train], **common_kwargs)
+    val_ds   = GlorysFileSequenceDataset(
+        file_list[n_train : n_train + n_val], **common_kwargs
+    )
+    test_ds  = GlorysFileSequenceDataset(file_list[n_train + n_val :], **common_kwargs)
+
+    print(
+        f"GLORYS splits — train: {len(train_ds)} | "
+        f"val: {len(val_ds)} | test: {len(test_ds)} samples"
+    )
+
+    def subsample(ds, rate: float):
+        if rate >= 1.0:
+            return ds
+        k = max(1, int(len(ds) * rate))
+        idx = torch.randperm(len(ds))[:k].tolist()
+        return Subset(ds, idx)
+
+    train_ds = subsample(train_ds, sampling_rate)
+    val_ds   = subsample(val_ds,   sampling_rate)
+    test_ds  = subsample(test_ds,  sampling_rate)
+
+    if use_deepspeed:
+        if dist.is_available() and dist.is_initialized():
+            batch_size = max(1, batch_size // dist.get_world_size())
+        train_loader = parallel_loader(train_ds, batch_size,     num_workers, shuffle=True)
+        val_loader   = parallel_loader(val_ds,   batch_size * 4, num_workers, shuffle=False)
+        test_loader  = parallel_loader(test_ds,  batch_size * 4, num_workers, shuffle=False)
+    else:
+        raise NotImplementedError(
+            "Non-DeepSpeed GLORYS training is not implemented. "
+            "Set training.deepspeed.enabled=true."
+        )
+
+    return {"train": train_loader, "val": val_loader, "test": test_loader}
+
+
+def build_era5_glorys_dataloaders(
+    zarr_dir: str,
+    zarr_pattern: str,
+    train_years: List[int],
+    val_years: List[int],
+    test_years: List[int],
+    xcfg,
+    use_deepspeed: bool,
+    batch_size: int = 1,
+    num_workers: int = 0,
+    sampling_rate: float = 1.0,
+) -> Dict[str, DataLoader]:
+    """
+    Build train / val / test DataLoaders for ERA5+GLORYS yearly zarr files.
+
+    Each split receives the zarr paths for its designated year list.
+    Windows never cross year boundaries, so the split is clean and deterministic.
+
+    Returns loaders compatible with collate_xarray_aurora and the existing
+    train_with_validation / validate functions.
+    """
+    from .era5_glorys_dataset import Era5GlorysZarrDataset
+    from pathlib import Path as _Path
+
+    def _paths_for_years(years):
+        ps = []
+        for y in sorted(years):
+            p = str(_Path(zarr_dir) / zarr_pattern.format(year=y))
+            if not _os.path.exists(p):
+                raise FileNotFoundError(f"ERA5+GLORYS zarr missing for year {y}: {p}")
+            ps.append(p)
+        return ps
+
+    train_paths = _paths_for_years(train_years)
+    val_paths   = _paths_for_years(val_years)
+    test_paths  = _paths_for_years(test_years)
+
+    common_kwargs = dict(
+        cfg=xcfg,
+        external_stats_path=str(xcfg.external_stats_path),
+        ocean_mask_2d_path=str(xcfg.ocean_mask_2d_path),
+        ocean_mask_3d_path=str(xcfg.ocean_mask_3d_path),
+        normalise_inputs=bool(getattr(xcfg, "normalise_inputs", True)),
+        normalise_targets=bool(getattr(xcfg, "normalise_targets", True)),
+    )
+
+    train_ds = Era5GlorysZarrDataset(train_paths, **common_kwargs)
+    val_ds   = Era5GlorysZarrDataset(val_paths,   **common_kwargs)
+    test_ds  = Era5GlorysZarrDataset(test_paths,  **common_kwargs)
+
+    print(
+        f"ERA5+GLORYS splits — train: {len(train_ds)} | "
+        f"val: {len(val_ds)} | test: {len(test_ds)} samples"
+    )
+
+    def subsample(ds, rate: float):
+        if rate >= 1.0:
+            return ds
+        k = max(1, int(len(ds) * rate))
+        idx = torch.randperm(len(ds))[:k].tolist()
+        return Subset(ds, idx)
+
+    train_ds = subsample(train_ds, sampling_rate)
+    val_ds   = subsample(val_ds,   sampling_rate)
+    test_ds  = subsample(test_ds,  sampling_rate)
+
+    if use_deepspeed:
+        if dist.is_available() and dist.is_initialized():
+            batch_size = max(1, batch_size // dist.get_world_size())
+        train_loader = parallel_loader(train_ds, batch_size,     num_workers, shuffle=True)
+        val_loader   = parallel_loader(val_ds,   batch_size * 4, num_workers, shuffle=False)
+        test_loader  = parallel_loader(test_ds,  batch_size * 4, num_workers, shuffle=False)
+    else:
+        raise NotImplementedError(
+            "Non-DeepSpeed ERA5+GLORYS training is not implemented. "
+            "Set training.deepspeed.enabled=true."
+        )
+
+    return {"train": train_loader, "val": val_loader, "test": test_loader}
