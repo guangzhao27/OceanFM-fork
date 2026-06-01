@@ -134,6 +134,11 @@ training:
   use_small_model: false  # Use full Aurora model
   resume_checkpoint_path: null  # Path to resume checkpoint
   save_checkpoint_path: "./checkpoints"  # Path to save checkpoints
+  checkpoint_tag: null           # DeepSpeed checkpoint tag (e.g. global_step56000)
+  max_rollout_steps: 12          # Number of autoregressive forecast steps to evaluate
+  rollout_stride: 1              # Stride between rollout starting points
+  max_rollout_samples: 0         # Cap number of starting points (0 = evaluate all)
+  output_dir: null               # Directory to write evaluation results (defaults to resume_checkpoint_path)
   deepspeed:
     enabled: true
     config:

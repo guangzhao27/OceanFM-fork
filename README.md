@@ -23,6 +23,9 @@ multiple node sbatch training: /sdcc/u/gzhao/scratch/OFM/OceanFM/scripts/IC2/sub
 
 batch Parameters: surf_vars, static_vars, atmos_vars, metadata
 
+test on auto-regressive performance:
+  bash /sdcc/u/gzhao/scratch/OFM/OceanFM/scripts/IC2/run_eval_multistep_rmse.sh <ROLLOUT_STRIDE> <MAX_SAMPLES>
+
 # DeepSpeed Command
 
 Single GPU run: python scirpts/ds_toy_train.py
