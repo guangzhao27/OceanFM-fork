@@ -1,6 +1,32 @@
 import xarray as xr
-from aurora import Batch, Metadata , AuroraPretrained, AuroraSmallPretrained
+from aurora import Batch, Metadata, AuroraPretrained, AuroraSmallPretrained
 import warnings
+
+from src.models.flexible_model import FlexibleOceanModel
+
+
+def build_flexible_model(xcfg, model_cfg) -> FlexibleOceanModel:
+    """
+    Build a FlexibleOceanModel from config.
+
+    Works when either xcfg.var_2d_names or xcfg.var_3d_names is empty,
+    unlike build_aurora_model which requires both.
+
+    Args:
+        xcfg:      XarrayConfig instance.
+        model_cfg: FlexibleModelConfig instance (or any object with
+                   hidden_channels and num_backbone_blocks attributes).
+    """
+    return FlexibleOceanModel(
+        surf_vars=tuple(xcfg.var_2d_names),
+        atmos_vars=tuple(xcfg.var_3d_names),
+        static_vars=tuple(xcfg.static_names),
+        history=int(xcfg.history),
+        num_levels=int(getattr(xcfg, "level_num", 50)),
+        hidden_channels=int(getattr(model_cfg, "hidden_channels", 256)),
+        num_backbone_blocks=int(getattr(model_cfg, "num_backbone_blocks", 6)),
+    )
+
 
 def build_aurora_model(xcfg, model_cfg, use_small_model=False) -> AuroraPretrained:
     

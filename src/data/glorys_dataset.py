@@ -145,14 +145,20 @@ class GlorysFileSequenceDataset(Dataset):
         self.stats_3d = GlorysFileSequenceDataset._glorys_shared_stats_3d
 
         # --- Load mask singleton ---
-        self._load_masks(ocean_mask_2d_path, ocean_mask_3d_path)
+        self._load_masks(
+            ocean_mask_2d_path,
+            ocean_mask_3d_path if cfg.var_3d_names else None,
+        )
 
         # --- Probe first file for dimension names and grid metadata ---
         ds0 = self._open_file(self.file_list[0])
         self._lat_name: str = _find_dim(ds0, cfg.lat_dim_candidates)
         self._lon_name: str = _find_dim(ds0, cfg.lon_dim_candidates)
         self._time_name: str = _find_dim(ds0, cfg.time_dim_candidates)
-        self._depth_name: str = _find_dim(ds0, cfg.level_dim_candidates)
+        if cfg.var_3d_names:
+            self._depth_name: Optional[str] = _find_dim(ds0, cfg.level_dim_candidates)
+        else:
+            self._depth_name = None
 
         # Warn about variables missing from the actual files
         present_2d, missing_2d = _partition_vars(ds0, cfg.var_2d_names)
@@ -165,9 +171,12 @@ class GlorysFileSequenceDataset(Dataset):
         self.var_3d_names: Tuple[str, ...] = present_3d
 
         # Depth level values (tuple of floats) used as Aurora atmos_levels
-        self.levels: Tuple[float, ...] = tuple(
-            float(v) for v in ds0[self._depth_name].values
-        )
+        if self._depth_name is not None:
+            self.levels: Tuple[float, ...] = tuple(
+                float(v) for v in ds0[self._depth_name].values
+            )
+        else:
+            self.levels = ()
 
         # Coarsened coordinate arrays (computed once)
         # Note: _lon_roll and _lat_flip must be initialised before _coarsened_coords is called
@@ -180,16 +189,17 @@ class GlorysFileSequenceDataset(Dataset):
         # Assign masks and apply the same lon roll and lat flip used for data arrays
         # so that mask spatial ordering matches the data convention.
         raw_mask_2d = GlorysFileSequenceDataset._glorys_shared_mask_2d  # (H, W)
-        raw_mask_3d = GlorysFileSequenceDataset._glorys_shared_mask_3d  # (L, H, W)
-        if self._lon_roll != 0:
-            self.ocean_mask_2d = torch.roll(raw_mask_2d, self._lon_roll, dims=-1)
-            self.ocean_mask_3d = torch.roll(raw_mask_3d, self._lon_roll, dims=-1)
-        else:
-            self.ocean_mask_2d = raw_mask_2d
-            self.ocean_mask_3d = raw_mask_3d
+        self.ocean_mask_2d = torch.roll(raw_mask_2d, self._lon_roll, dims=-1) if self._lon_roll != 0 else raw_mask_2d
         if self._lat_flip:
             self.ocean_mask_2d = torch.flip(self.ocean_mask_2d, dims=[0])
-            self.ocean_mask_3d = torch.flip(self.ocean_mask_3d, dims=[1])
+
+        if cfg.var_3d_names:
+            raw_mask_3d = GlorysFileSequenceDataset._glorys_shared_mask_3d  # (L, H, W)
+            self.ocean_mask_3d = torch.roll(raw_mask_3d, self._lon_roll, dims=-1) if self._lon_roll != 0 else raw_mask_3d
+            if self._lat_flip:
+                self.ocean_mask_3d = torch.flip(self.ocean_mask_3d, dims=[1])
+        else:
+            self.ocean_mask_3d = None
 
         # Static variables: ocean_mask_2d as float32 (H, W)
         self.static_vars_np: Dict[str, np.ndarray] = {
@@ -201,8 +211,8 @@ class GlorysFileSequenceDataset(Dataset):
     # ------------------------------------------------------------------
 
     @classmethod
-    def _load_masks(cls, mask_2d_path: str, mask_3d_path: str) -> None:
-        """Load 2D and 3D masks into class-level singletons (once per process)."""
+    def _load_masks(cls, mask_2d_path: str, mask_3d_path: Optional[str]) -> None:
+        """Load 2D and (optionally) 3D masks into class-level singletons."""
         if cls._glorys_shared_mask_2d is None:
             ds = xr.open_dataset(mask_2d_path)
             var = next(iter(ds.data_vars))
@@ -210,7 +220,7 @@ class GlorysFileSequenceDataset(Dataset):
                 ds[var].values.astype(bool)
             )
             ds.close()
-        if cls._glorys_shared_mask_3d is None:
+        if mask_3d_path is not None and cls._glorys_shared_mask_3d is None:
             ds = xr.open_dataset(mask_3d_path)
             var = next(iter(ds.data_vars))
             cls._glorys_shared_mask_3d = torch.from_numpy(

@@ -7,6 +7,12 @@ class XarrayConfig:
     var_3d_names: Tuple[str, ...] = ('thetao', 'so', 'uo', 'vo',)
     static_names: Tuple[str, ...] = ("sea_mask", )
 
+    def __post_init__(self):
+        if not self.var_2d_names and not self.var_3d_names:
+            raise ValueError(
+                "At least one of var_2d_names or var_3d_names must be non-empty."
+            )
+
     history: int = 2          # frames used as input
     horizon: int = 1          # predict steps
     step: int = 1             # stride between frames 
@@ -17,7 +23,13 @@ class XarrayConfig:
     lon_dim_candidates:   Tuple[str, ...] = ("lon", "longitude", "x")
     level_dim_candidates: Tuple[str, ...] = ("level", "lev", "plev", "isobaricInhPa")
   
-@dataclass  
+@dataclass
+class FlexibleModelConfig:
+    hidden_channels: int = 256
+    num_backbone_blocks: int = 6
+
+
+@dataclass
 class AuroraModelConfig:
     encoder_depths: Tuple[int, ...] = (6, 10, 8)
     encoder_num_heads: tuple[int, ...] = (8, 16, 32)

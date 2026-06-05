@@ -16,6 +16,8 @@ def collate_xarray_aurora(batch: List[Tuple[dict, dict]]) -> Tuple[Batch, Batch]
         # stack each tensor along batch dim; assume same keys per sample
         # 1) surf / atmos
         def stack_var_dict(list_of_var_dicts: List[Dict[str, torch.Tensor]]) -> Dict[str, torch.Tensor]:
+            if not list_of_var_dicts or not list_of_var_dicts[0]:
+                return {}
             keys = list(list_of_var_dicts[0].keys())
             out = {}
             for k in keys:
@@ -37,7 +39,7 @@ def collate_xarray_aurora(batch: List[Tuple[dict, dict]]) -> Tuple[Batch, Batch]
 
         lat = side_dicts[0]["metadata"]["lat"]
         lon = side_dicts[0]["metadata"]["lon"]
-        levels = tuple(side_dicts[0]["metadata"]["levels"])
+        levels = tuple(side_dicts[0]["metadata"].get("levels", ()))
 
         meta = Metadata(
             lat=lat,

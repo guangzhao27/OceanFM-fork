@@ -98,7 +98,10 @@ class Era5GlorysZarrDataset(Dataset):
         self.stats_3d = Era5GlorysZarrDataset._shared_stats_3d
 
         # --- Load masks (class-level singleton) ---
-        self._load_masks(ocean_mask_2d_path, ocean_mask_3d_path)
+        self._load_masks(
+            ocean_mask_2d_path,
+            ocean_mask_3d_path if cfg.var_3d_names else None,
+        )
 
         # --- Open all zarrs lazily; probe first for dimension/variable metadata ---
         self._zarr_stores: List[xr.Dataset] = [
@@ -106,10 +109,13 @@ class Era5GlorysZarrDataset(Dataset):
         ]
         probe = self._zarr_stores[0]
 
-        self._lat_name:   str = _find_dim(probe, cfg.lat_dim_candidates)
-        self._lon_name:   str = _find_dim(probe, cfg.lon_dim_candidates)
-        self._time_name:  str = _find_dim(probe, cfg.time_dim_candidates)
-        self._depth_name: str = _find_dim(probe, cfg.level_dim_candidates)
+        self._lat_name:  str = _find_dim(probe, cfg.lat_dim_candidates)
+        self._lon_name:  str = _find_dim(probe, cfg.lon_dim_candidates)
+        self._time_name: str = _find_dim(probe, cfg.time_dim_candidates)
+        if cfg.var_3d_names:
+            self._depth_name: Optional[str] = _find_dim(probe, cfg.level_dim_candidates)
+        else:
+            self._depth_name = None
 
         # Identify which configured vars are actually present
         present_2d, missing_2d = _partition_vars(probe, cfg.var_2d_names)
@@ -122,9 +128,12 @@ class Era5GlorysZarrDataset(Dataset):
         self.var_3d_names: Tuple[str, ...] = present_3d
 
         # Depth levels used as Aurora atmos_levels
-        self.levels: Tuple[float, ...] = tuple(
-            float(v) for v in probe[self._depth_name].values
-        )
+        if self._depth_name is not None:
+            self.levels: Tuple[float, ...] = tuple(
+                float(v) for v in probe[self._depth_name].values
+            )
+        else:
+            self.levels = ()
 
         # Coordinate arrays (coarsening not applied — zarr already at final resolution)
         self._lon_roll: int = 0
@@ -133,9 +142,12 @@ class Era5GlorysZarrDataset(Dataset):
 
         # Align masks to the same spatial convention
         raw_mask_2d = Era5GlorysZarrDataset._shared_mask_2d  # (H, W)
-        raw_mask_3d = Era5GlorysZarrDataset._shared_mask_3d  # (L, H, W)
         self.ocean_mask_2d = self._apply_spatial_transform_2d(raw_mask_2d.float().numpy()).unsqueeze(0)
-        self.ocean_mask_3d = self._apply_spatial_transform_2d(raw_mask_3d.float().numpy())
+        if cfg.var_3d_names:
+            raw_mask_3d = Era5GlorysZarrDataset._shared_mask_3d  # (L, H, W)
+            self.ocean_mask_3d = self._apply_spatial_transform_2d(raw_mask_3d.float().numpy())
+        else:
+            self.ocean_mask_3d = None
 
         self.static_vars_np: Dict[str, np.ndarray] = {
             "ocean_mask_2d": Era5GlorysZarrDataset._shared_mask_2d.numpy().astype(np.float32)
@@ -160,13 +172,13 @@ class Era5GlorysZarrDataset(Dataset):
     # ------------------------------------------------------------------
 
     @classmethod
-    def _load_masks(cls, mask_2d_path: str, mask_3d_path: str) -> None:
+    def _load_masks(cls, mask_2d_path: str, mask_3d_path: Optional[str]) -> None:
         if cls._shared_mask_2d is None:
             ds = xr.open_dataset(mask_2d_path)
             var = next(iter(ds.data_vars))
             cls._shared_mask_2d = torch.from_numpy(ds[var].values.astype(bool))
             ds.close()
-        if cls._shared_mask_3d is None:
+        if mask_3d_path is not None and cls._shared_mask_3d is None:
             ds = xr.open_dataset(mask_3d_path)
             var = next(iter(ds.data_vars))
             cls._shared_mask_3d = torch.from_numpy(ds[var].values.astype(bool))

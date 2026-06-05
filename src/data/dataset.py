@@ -61,10 +61,13 @@ def load_external_stats_from_summary(cfg, summary_ds):
     external_stats_3d = {}
     static_stats = {}
 
-    level_name = _find_dim(summary_ds, cfg.level_dim_candidates)
-    
-    levels = summary_ds[level_name].values
-    num_levels = len(levels)
+    if cfg.var_3d_names:
+        level_name = _find_dim(summary_ds, cfg.level_dim_candidates)
+        levels = summary_ds[level_name].values
+        num_levels = len(levels)
+    else:
+        levels = []
+        num_levels = 0
 
     # --- 2D variables (time, lat, lon): scalar mean and std ---
     for var in cfg.var_2d_names:
@@ -261,12 +264,11 @@ class XarrayNextStep(Dataset):
         self.time_name = _find_dim(ds, cfg.time_dim_candidates)
         self.lat_name  = _find_dim(ds, cfg.lat_dim_candidates)
         self.lon_name  = _find_dim(ds, cfg.lon_dim_candidates)
-        self.level_name  = _find_dim(ds, cfg.level_dim_candidates)
-        # self.level_name = None
-        # for cand in cfg.level_dim_candidates:
-        #     if cand in ds.dims or cand in ds.coords:
-        #         self.level_name = cand
-        #         break
+        self.level_name = None
+        for _cand in cfg.level_dim_candidates:
+            if _cand in ds.dims or _cand in ds.coords:
+                self.level_name = _cand
+                break
 
         # --- vars present
         var_2d_present, var_2d_missing = _partition_vars(ds, cfg.var_2d_names)
@@ -359,11 +361,11 @@ class XarrayNextStep(Dataset):
         if XarrayNextStep._shared_ocean_mask_2d is None:
             XarrayNextStep._shared_ocean_mask_2d = _load_mask(ocean_mask_2d_path)
 
-        if XarrayNextStep._shared_ocean_mask_3d is None:
+        if self.var_3d_names and XarrayNextStep._shared_ocean_mask_3d is None:
             XarrayNextStep._shared_ocean_mask_3d = _load_mask(ocean_mask_3d_path)
 
         self.ocean_mask_2d = XarrayNextStep._shared_ocean_mask_2d
-        self.ocean_mask_3d = XarrayNextStep._shared_ocean_mask_3d
+        self.ocean_mask_3d = XarrayNextStep._shared_ocean_mask_3d  # None when 2D-only
 
 
     # ---------- slicing ----------
