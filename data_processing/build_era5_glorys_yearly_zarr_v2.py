@@ -15,7 +15,7 @@ Example:
     python data_processing/build_era5_glorys_yearly_zarr_v2.py \
       --year 2019 \
       --glorys_root /global/cfs/cdirs/m4259/GLORYS/GLOBAL_MULTIYEAR_PHY_001_030/cmems_mod_glo_phy_my_0.083deg_P1D-m_202311 \
-      --era5_root /global/cfs/cdirs/m4259/OFM/ERA5_bilinear_remap_onto_GLORYS_grid \
+      --era5_root /pscratch/sd/a/anolan/OFM-ERA5_remapping/netcdf \
       --output_dir /global/cfs/cdirs/m4259/OFM/ERA5_GLORY \
       --output_name era5_glorys_2019.zarr \
       --stats_name era5_glorys_2019_stats.nc \
@@ -32,6 +32,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -42,8 +43,34 @@ import xarray as xr
 
 
 ERA5_VARIABLES: Tuple[str, ...] = ("d2m", "ro", "ssrd", "strd", "t2m", "tp", "u10", "v10")
+
+# New ERA5 source layout: per-variable directories of monthly daily-aggregate
+# NetCDF files on the GLORYS grid, e.g.
+#   {era5_root}/2m_temperature/2m_temperature_daily_mean_2019_01.nc
+# Each file holds the short var name (t2m, u10, ...) over (valid_time, latitude, longitude).
+# Maps short var -> (directory name, aggregation kind).
+ERA5_VAR_DIRS: Dict[str, Tuple[str, str]] = {
+    "u10": ("10m_u_component_of_wind", "daily_mean"),
+    "v10": ("10m_v_component_of_wind", "daily_mean"),
+    "d2m": ("2m_dewpoint_temperature", "daily_mean"),
+    "t2m": ("2m_temperature", "daily_mean"),
+    "ro": ("runoff", "daily_sum"),
+    "ssrd": ("surface_solar_radiation_downwards", "daily_sum"),
+    "strd": ("surface_thermal_radiation_downwards", "daily_sum"),
+    "tp": ("total_precipitation", "daily_sum"),
+}
+
 EPS: float = 1e-8
 DATE_RE = re.compile(r"_(\d{8})_R\d{8}\.nc$")
+
+
+def era5_monthly_path(era5_root: str, var: str, year: int, month: int) -> str:
+    """Path to the monthly ERA5 NetCDF for a variable, e.g.
+    {era5_root}/2m_temperature/2m_temperature_daily_mean_2019_01.nc
+    """
+    dir_name, kind = ERA5_VAR_DIRS[var]
+    fname = f"{dir_name}_{kind}_{year}_{month:02d}.nc"
+    return str(Path(era5_root) / dir_name / fname)
 
 
 @dataclass(frozen=True)
@@ -72,9 +99,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stats_name", type=str, default=None)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--dry_run", action="store_true")
-    parser.add_argument("--chunk_lat", type=int, default=256)
-    parser.add_argument("--chunk_lon", type=int, default=256)
-    parser.add_argument("--chunk_depth", type=int, default=5)
+    # Full-grid spatial chunks (1 chunk per var per day) to keep the file/inode
+    # count tiny: the old 256x256x5 chunking produced ~2.7M files/year (~82M for
+    # 30 yr), which blew the CFS inode quota. Full-spatial => ~7K files/year.
+    # A 3D chunk is 50*2041*4320*4 B ~= 1.76 GB; the build only holds one day in
+    # memory and training reads whole global fields, so single big chunks are fine.
+    parser.add_argument("--chunk_lat", type=int, default=2041)
+    parser.add_argument("--chunk_lon", type=int, default=4320)
+    parser.add_argument("--chunk_depth", type=int, default=50)
     parser.add_argument(
         "--allow_missing_days",
         action="store_true",
@@ -129,14 +161,20 @@ def validate_and_get_dates(
     end = pd.Timestamp(f"{year}-12-31")
 
     for var in ERA5_VARIABLES:
-        path = str(Path(era5_root) / f"{var}.zarr")
-        # Opened only to read the time axis, then immediately closed.
-        ds = xr.open_zarr(path, consolidated=False)
-        ds_year = ds.sel(time=slice(start, end))
-        idx = pd.DatetimeIndex(pd.to_datetime(ds_year["time"].values).normalize().unique()).sort_values()
-        ds.close()
-        del ds, ds_year
+        # Probe the 12 monthly NetCDF files for this var/year; read valid_time only.
+        days_for_var: List[pd.Timestamp] = []
+        for month in range(1, 13):
+            path = era5_monthly_path(era5_root, var, year, month)
+            if not os.path.exists(path):
+                continue
+            ds = xr.open_dataset(path)
+            times = pd.to_datetime(ds["valid_time"].values).normalize()
+            ds.close()
+            del ds
+            days_for_var.extend(list(times))
         gc.collect()
+        idx = pd.DatetimeIndex(sorted(set(days_for_var)))
+        idx = idx[(idx >= start) & (idx <= end)]
         if len(idx) == 0:
             raise ValueError(f"ERA5 variable '{var}' has no timestamps for year={year}")
         era5_intersection = idx if era5_intersection is None else era5_intersection.intersection(idx)
@@ -171,33 +209,57 @@ def open_glorys_day(glorys_path: str, day: pd.Timestamp) -> xr.Dataset:
     return ds
 
 
-def extract_era5_day_to_numpy(
-    era5_root: str,
-    var: str,
-    day: pd.Timestamp,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Open one ERA5 zarr variable, extract one day, return (data, lat, lon).
+class Era5MonthlyReader:
+    """Reads ERA5 days while keeping at most one open monthly NetCDF per var.
 
-    The zarr store is opened and closed within this function so the LRU
-    chunk cache is released before the next call.
+    The ERA5 monthly NetCDFs are large (hundreds of MB). Opening one per day
+    per variable — as the original ``extract_era5_day_to_numpy`` did — meant
+    ~31x8 full-file opens per month and dominated the per-day build cost.
+
+    This reader caches the open Dataset handle for each variable and reopens
+    only when the month changes. The handles stay lazy (only the requested
+    day is loaded via ``.values``), so memory stays bounded to one day's slice.
+    Days must be iterated in chronological order for the cache to be effective.
     """
-    path = str(Path(era5_root) / f"{var}.zarr")
-    ds = xr.open_zarr(path, consolidated=False)
 
-    lat_name = "latitude" if "latitude" in ds.dims else "lat"
-    lon_name = "longitude" if "longitude" in ds.dims else "lon"
+    def __init__(self, era5_root: str) -> None:
+        self.era5_root = era5_root
+        # var -> (year, month, open Dataset)
+        self._cache: Dict[str, Tuple[int, int, xr.Dataset]] = {}
 
-    if "number" in ds.coords and ds["number"].ndim == 0:
-        ds = ds.reset_coords("number", drop=True)
+    def _get_ds(self, var: str, year: int, month: int) -> xr.Dataset:
+        cached = self._cache.get(var)
+        if cached is not None:
+            cy, cm, ds = cached
+            if cy == year and cm == month:
+                return ds
+            ds.close()
+            del self._cache[var]
+        path = era5_monthly_path(self.era5_root, var, year, month)
+        ds = xr.open_dataset(path)
+        self._cache[var] = (year, month, ds)
+        return ds
 
-    da = ds[var].sel(time=[day])
-    data = da.values.astype(np.float32)  # load to RAM now; store is closed next
-    lat = ds[lat_name].values.astype(np.float32)
-    lon = ds[lon_name].values.astype(np.float32)
+    def day_to_numpy(
+        self, var: str, day: pd.Timestamp
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return (data, lat, lon) for one day; data shape (1, lat, lon)."""
+        ds = self._get_ds(var, day.year, day.month)
+        # lat/lon stored as 1D data vars 'lat'/'lon' over dims latitude/longitude.
+        lat = ds["lat"].values.astype(np.float32)
+        lon = ds["lon"].values.astype(np.float32)
+        da = ds[var].sel(valid_time=[np.datetime64(day)])
+        data = da.values.astype(np.float32)  # (1, latitude, longitude)
+        del da
+        return data, lat, lon
 
-    ds.close()
-    del ds, da
-    return data, lat, lon
+    def close(self) -> None:
+        for _var, (_y, _m, ds) in list(self._cache.items()):
+            try:
+                ds.close()
+            except Exception:
+                pass
+        self._cache.clear()
 
 
 def cast_data_vars_float32(ds: xr.Dataset) -> xr.Dataset:
@@ -212,7 +274,7 @@ def cast_data_vars_float32(ds: xr.Dataset) -> xr.Dataset:
 
 def build_merged_day(
     glorys_path: str,
-    era5_root: str,
+    era5_reader: "Era5MonthlyReader",
     day: pd.Timestamp,
 ) -> xr.Dataset:
     """Build a merged GLORYS+ERA5 dataset for one day.
@@ -225,7 +287,7 @@ def build_merged_day(
     era5_arrays: Dict[str, xr.DataArray] = {}
     era5_lat = era5_lon = None
     for var in ERA5_VARIABLES:
-        data, lat, lon = extract_era5_day_to_numpy(era5_root, var, day)
+        data, lat, lon = era5_reader.day_to_numpy(var, day)
         if era5_lat is None:
             era5_lat = lat
             era5_lon = lon
@@ -251,18 +313,29 @@ def build_merged_day(
 
 
 def _lustre_rmtree(path: str) -> None:
-    """Delete a directory tree reliably on Lustre / CFS.
+    """Clear an existing zarr store path on Lustre / CFS quickly.
 
-    Lustre's metadata server can reject rm -rf on directories with many nested
-    subdirectories (zarr v3 stores c/ chunk dirs).  `find -depth -delete` works
-    bottom-up and handles this correctly.  Falls back to shutil.rmtree on error.
+    Deleting a zarr v3 store in place is pathologically slow on this CFS/Lustre
+    (the deeply nested ``c/`` chunk dirs delete at only a few entries/second via
+    ``find -delete`` or rmtree — a full year's store can take *hours*, blowing
+    the job wall limit).  Instead we just *rename* the store aside to a sibling
+    ``.trash_*`` directory, which is an O(1) metadata op, and let the build
+    recreate the path immediately.  The renamed cruft is left for out-of-band
+    cleanup (e.g. ``find <dir>/.trash_* -depth -delete`` in a maintenance job).
+
+    Falls back to in-place bottom-up deletion only if the rename fails.
     """
-    result = subprocess.run(
-        ["find", path, "-depth", "-delete"],
-        capture_output=True,
-    )
+    parent = os.path.dirname(os.path.abspath(path))
+    trash = os.path.join(parent, f".trash_{os.path.basename(path)}_{os.getpid()}_{int(time.time())}")
+    try:
+        os.rename(path, trash)
+        print(f"[INFO] Existing store renamed aside (fast overwrite): {trash}", flush=True)
+        return
+    except OSError as exc:
+        print(f"[WARN] rename-aside failed ({exc}); falling back to in-place delete", flush=True)
+
+    result = subprocess.run(["find", path, "-depth", "-delete"], capture_output=True)
     if result.returncode != 0 or os.path.exists(path):
-        # Fallback: walk manually bottom-up
         for root, dirs, files in os.walk(path, topdown=False):
             for f in files:
                 try:
@@ -279,7 +352,7 @@ def _lustre_rmtree(path: str) -> None:
         except OSError:
             pass
     if os.path.exists(path):
-        raise OSError(f"Failed to delete existing zarr: {path}")
+        raise OSError(f"Failed to clear existing zarr: {path}")
 
 
 def write_zarr_streaming(
@@ -298,30 +371,34 @@ def write_zarr_streaming(
         else:
             raise FileExistsError(f"Output zarr exists: {out_path}; use --overwrite.")
 
+    era5_reader = Era5MonthlyReader(era5_root)
     first = True
-    for i, day in enumerate(dates):
-        merged_day = build_merged_day(glorys_map[day], era5_root, day)
+    try:
+        for i, day in enumerate(dates):
+            merged_day = build_merged_day(glorys_map[day], era5_reader, day)
 
-        chunks: Dict[str, int] = {"time": 1}
-        if "lat" in merged_day.dims:
-            chunks["lat"] = int(chunk_lat)
-        if "lon" in merged_day.dims:
-            chunks["lon"] = int(chunk_lon)
-        if "depth" in merged_day.dims:
-            chunks["depth"] = int(chunk_depth)
+            chunks: Dict[str, int] = {"time": 1}
+            if "lat" in merged_day.dims:
+                chunks["lat"] = int(chunk_lat)
+            if "lon" in merged_day.dims:
+                chunks["lon"] = int(chunk_lon)
+            if "depth" in merged_day.dims:
+                chunks["depth"] = int(chunk_depth)
 
-        if first:
-            merged_day.chunk(chunks).to_zarr(out_path, mode="w")
-            first = False
-        else:
-            merged_day.chunk(chunks).to_zarr(out_path, mode="a", append_dim="time")
+            if first:
+                merged_day.chunk(chunks).to_zarr(out_path, mode="w")
+                first = False
+            else:
+                merged_day.chunk(chunks).to_zarr(out_path, mode="a", append_dim="time")
 
-        merged_day.close()
-        del merged_day
-        gc.collect()
+            merged_day.close()
+            del merged_day
+            gc.collect()
 
-        if (i + 1) % 30 == 0 or (i + 1) == len(dates):
-            print(f"[INFO] Wrote {i + 1}/{len(dates)} day(s) to zarr")
+            if (i + 1) % 30 == 0 or (i + 1) == len(dates):
+                print(f"[INFO] Wrote {i + 1}/{len(dates)} day(s) to zarr", flush=True)
+    finally:
+        era5_reader.close()
 
 
 def summarize_dataset(ds: xr.Dataset) -> xr.Dataset:
@@ -370,7 +447,11 @@ def main() -> None:
     print(f"[INFO] Using {len(dates)} day(s), first={dates[0].date()}, last={dates[-1].date()}")
 
     # Probe first day for schema/coordinate verification.
-    probe_merged = build_merged_day(glorys_map[dates[0]], args.era5_root, dates[0])
+    probe_reader = Era5MonthlyReader(args.era5_root)
+    try:
+        probe_merged = build_merged_day(glorys_map[dates[0]], probe_reader, dates[0])
+    finally:
+        probe_reader.close()
     glorys_vars = sorted([str(v) for v in probe_merged.data_vars if v not in ERA5_VARIABLES])
     merged_vars = sorted([str(v) for v in probe_merged.data_vars])
     print(f"[INFO] GLORYS vars: {glorys_vars}")
@@ -389,14 +470,14 @@ def main() -> None:
         output_zarr=out_zarr,
         output_stats=out_stats,
     )
-    save_report(report, args.output_dir, year)
-    print(f"[INFO] Report written: {Path(args.output_dir) / f'era5_glorys_{year}_report.json'}")
-
     probe_merged.close()
     del probe_merged
     gc.collect()
 
     if args.dry_run:
+        # In dry-run we still emit the report for inspection (no zarr written).
+        save_report(report, args.output_dir, year)
+        print(f"[INFO] Report written (dry-run): {Path(args.output_dir) / f'era5_glorys_{year}_report.json'}")
         print("[INFO] Dry-run complete. No zarr/stats written.")
         return
 
@@ -423,6 +504,12 @@ def main() -> None:
     stats_ds.to_netcdf(out_stats)
     ds_for_stats.close()
     stats_ds.close()
+
+    # Write the report LAST, only after the zarr + stats are fully written, so a
+    # partial/timed-out year never leaves a 365/365 report that would make the
+    # SLURM skip-logic wrongly treat it as complete on rerun.
+    save_report(report, args.output_dir, year)
+    print(f"[INFO] Report written: {Path(args.output_dir) / f'era5_glorys_{year}_report.json'}")
 
     print("[INFO] Done.")
 

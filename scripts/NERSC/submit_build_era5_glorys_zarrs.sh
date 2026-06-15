@@ -1,20 +1,22 @@
 #!/bin/bash
 #SBATCH --qos=regular
-#SBATCH --time=06:00:00
+# Each year moves ~2.5 TB of GLORYS 3D data (read+write), decompression-bound at
+# ~90-100 s/day => ~9-10 h/year. regular qos allows up to 48 h; 16 h gives margin.
+#SBATCH --time=16:00:00
 #SBATCH --constraint=cpu
 #SBATCH --account=m4259
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
-#SBATCH --array=1993-2024
+#SBATCH --array=1993-2022
 #SBATCH --job-name=build_era5_glorys_zarr
 #SBATCH --output=logs/build_era5_glorys_%a.out
 #SBATCH --error=logs/build_era5_glorys_%a.err
 
 # Build one ERA5+GLORYS yearly zarr per SLURM array task.
 #
-# Submit all years (1993-2024) at once:
+# Submit all years (1993-2022) at once:
 #   mkdir -p logs
 #   sbatch scripts/NERSC/submit_build_era5_glorys_zarrs.sh
 #
@@ -29,12 +31,19 @@ set -euo pipefail
 YEAR=${SLURM_ARRAY_TASK_ID}
 
 cd /pscratch/sd/g/gzhao27/OFM
+# Disable nounset around conda: conda's deactivate hooks reference unset
+# vars (e.g. CONDA_BACKUP_CXX) and would abort under `set -u`.
+set +u
 source ~/anaconda3/etc/profile.d/conda.sh
 conda activate /pscratch/sd/g/gzhao27/conda/OFM_py311_zarr3
+set -u
 
 GLORYS_ROOT="/global/cfs/cdirs/m4259/GLORYS/GLOBAL_MULTIYEAR_PHY_001_030/cmems_mod_glo_phy_my_0.083deg_P1D-m_202311"
-ERA5_ROOT="/global/cfs/cdirs/m4259/OFM/ERA5_bilinear_remap_onto_GLORYS_grid"
-OUTPUT_DIR="/global/cfs/cdirs/m4259/OFM/ERA5_GLORY"
+ERA5_ROOT="/pscratch/sd/a/anolan/OFM-ERA5_remapping/netcdf"
+# OUTPUT_DIR can be overridden at submit time, e.g. for a pscratch pilot:
+#   OUTPUT_DIR=/pscratch/sd/g/gzhao27/OFM/ERA5_GLORY_pilot \
+#     sbatch --export=ALL --array=1993-1994 scripts/NERSC/submit_build_era5_glorys_zarrs.sh
+OUTPUT_DIR="${OUTPUT_DIR:-/global/cfs/cdirs/m4259/OFM/ERA5_GLORY}"
 
 ZARR_OUT="${OUTPUT_DIR}/era5_glorys_${YEAR}.zarr"
 STATS_OUT="${OUTPUT_DIR}/era5_glorys_${YEAR}_stats.nc"
