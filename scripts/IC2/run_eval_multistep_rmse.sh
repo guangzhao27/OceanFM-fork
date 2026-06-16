@@ -43,7 +43,7 @@ MAX_STEPS=12       # forecast lead times to evaluate (steps 1 to 12)
 ROLLOUT_STRIDE=${1:-1}   # stride between rollout starting points (default 1)
 MAX_SAMPLES=${2:-1}      # max rollout starting points to evaluate (default 1 for quick test; 0 = all)
 
-BASE="/sdcc/u/gzhao/scratch/OFM/zarr_files_with_wind"
+BASE="/sdcc/u/gzhao/scratch/OMIP-zarr"
 TRAIN_LIST=$BASE/train_file_list.txt
 TEST_LIST=$BASE/test_file_list.txt
 

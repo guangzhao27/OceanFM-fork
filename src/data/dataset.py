@@ -3,7 +3,19 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader
-from aurora.normalisation import locations, scales
+from src.models.oasis.normalisation import locations, scales
+
+# Stats must be registered into the normalisation table that each model reads from. To support
+# A/B testing of the OASIS and Aurora training paths from the same data pipeline, register into
+# both tables. Aurora is optional (best-effort), so the OASIS path works without it installed.
+_stats_targets = [(locations, scales)]
+try:
+    from aurora.normalisation import locations as _aurora_locations, scales as _aurora_scales
+
+    if _aurora_locations is not locations:
+        _stats_targets.append((_aurora_locations, _aurora_scales))
+except Exception:  # pragma: no cover - aurora not installed
+    pass
 import random
 import os
 
@@ -40,17 +52,19 @@ def load_external_stats_from_summary(cfg, summary_ds):
         return f"{var}_{level_str}"
 
     def aurora_stats_update(var_2d_dict, var_3d_dict, static_dict, levels):
-        for v in var_2d_dict:
-            locations[v] = var_2d_dict[v]['mean']
-            scales[v] = var_2d_dict[v]['std']
-        for v in var_3d_dict:
-            for i, l in enumerate(levels):
-                key = _level_key(v, l)
-                locations[key] = var_3d_dict[v]['mean'][i]
-                scales[key] = var_3d_dict[v]['std'][i]
-        for v in static_dict:
-            locations[v] = static_dict[v]['mean']
-            scales[v] = static_dict[v]['std']
+        # Register into every active normalisation table (OASIS and, if present, Aurora).
+        for _loc, _sc in _stats_targets:
+            for v in var_2d_dict:
+                _loc[v] = var_2d_dict[v]['mean']
+                _sc[v] = var_2d_dict[v]['std']
+            for v in var_3d_dict:
+                for i, l in enumerate(levels):
+                    key = _level_key(v, l)
+                    _loc[key] = var_3d_dict[v]['mean'][i]
+                    _sc[key] = var_3d_dict[v]['std'][i]
+            for v in static_dict:
+                _loc[v] = static_dict[v]['mean']
+                _sc[v] = static_dict[v]['std']
         return
     """
     Populate external_stats_2d, external_stats_3d, static_stats 

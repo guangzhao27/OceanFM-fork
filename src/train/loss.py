@@ -1,5 +1,5 @@
 import torch
-from aurora import Batch
+from src.models.oasis import Batch
 
 
 
@@ -51,7 +51,7 @@ def next_step_loss(pred: Batch, tgt: Batch, exclude_vars=None) -> torch.Tensor:
     if exclude_vars is None:
         exclude_vars = []
     
-    loss = pred.surf_vars[next(iter(pred.surf_vars))].new_tensor(0.0)
+    # Start at zero. (Works for 2D-only / 3D-only batches where one of the dicts is empty.)
     loss = 0.0
 
     # Surface variables
