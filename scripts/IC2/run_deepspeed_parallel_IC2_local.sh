@@ -52,7 +52,7 @@ echo "MASTER_PORT = $MASTER_PORT"
 RUN_NAME="wmb_$(date +%Y%m%d_%H%M%S)_${model_stage}_${lr}_${N}_${SLURM_JOB_ID:-nojid}"
 echo "Run name: $RUN_NAME"
 
-BASE="/sdcc/u/gzhao/scratch/OFM/zarr_files_with_wind"
+BASE="/sdcc/u/gzhao/scratch/OMIP-zarr"
 TRAIN_LIST=$BASE/train_file_list.txt
 TEST_LIST=$BASE/test_file_list.txt
 TRAIN_FILES=$(head -n $N $TRAIN_LIST | \

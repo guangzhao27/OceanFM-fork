@@ -19,3 +19,7 @@ readme.txt
 .github/
 CLAUDE.md
 /ERA5_GLORY_pilot/
+CLAUDE.local.md
+.claude/settings.local.json
+/.claude/*
+/tests/*

@@ -1,5 +1,5 @@
 from typing import Dict, Tuple, List, Optional
-from aurora import Batch, Metadata
+from src.models.oasis import Batch, Metadata
 import glob as _glob
 import os as _os
 import torch

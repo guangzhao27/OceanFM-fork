@@ -51,7 +51,7 @@ echo "MASTER_PORT = $MASTER_PORT"
 echo "Run name: $run_name"
 echo ""
 
-BASE="/sdcc/u/gzhao/scratch/OFM/zarr_files_with_wind"
+BASE="/sdcc/u/gzhao/scratch/OMIP-zarr"
 TRAIN_LIST=$BASE/train_file_list.txt
 TEST_LIST=$BASE/test_file_list.txt
 TRAIN_FILES=$(head -n $N $TRAIN_LIST | \
