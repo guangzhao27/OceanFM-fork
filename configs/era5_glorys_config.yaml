@@ -10,6 +10,7 @@ xarray:
   # GLORYS volumetric (3D) variables
   var_3d_names: ['thetao', 'so', 'uo', 'vo']
   static_names: ['ocean_mask_2d']
+  static3d_names: []  # 3D static vars (e.g. 'ocean_mask_3d'); OASIS-only, empty by default
   # ERA5 vars are auxiliary forcing; exclude from loss so the model is only
   # penalized on its ocean state predictions.
   exclude_vars_from_loss: ['d2m', 'ro', 'ssrd', 'strd', 't2m', 'tp', 'u10', 'v10']

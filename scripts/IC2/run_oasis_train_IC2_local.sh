@@ -68,6 +68,10 @@ deepspeed scripts/ds_oasis_train.py \
             xarray.ocean_mask_3d_path="$BASE/3d_land_mask.nc" \
             "xarray.data_paths=[$TRAIN_FILES]" \
             "xarray.heldout_test_path=[$TEST_FILES]" \
+            "xarray.var_2d_names=[]" \
+            "xarray.var_3d_names=['thetao', 'so']" \
+            "xarray.static_names=[]" \
+            "xarray.static3d_names=['ocean_mask_3d']" \
             xarray.train_frac=0.1 \
             xarray.val_frac=0.1 \
             aurora_model.stage=$model_stage \

@@ -110,7 +110,10 @@ def load_external_stats_from_summary(cfg, summary_ds):
     # --- static variables (no spatial dimension) ---
     for var in cfg.static_names:
         static_stats[var] = {"mean": 0.0, "std": 1.0}
-    
+    # 3D static variables (e.g. ocean_mask_3d) get the same identity normalisation as 2D statics.
+    for var in getattr(cfg, "static3d_names", ()) or ():
+        static_stats[var] = {"mean": 0.0, "std": 1.0}
+
     aurora_stats_update(external_stats_2d, external_stats_3d, static_stats, levels)
 
     return external_stats_2d, external_stats_3d
@@ -329,12 +332,18 @@ class XarrayNextStep(Dataset):
             cached = static_cache[file_key]
             self.lat_np = cached["lat"]
             self.lon_np = cached["lon"]
-            self.static_vars_np["ocean_mask_2d"] = cached["ocean_mask_2d"]
+            if "ocean_mask_2d" in cfg.static_names:
+                self.static_vars_np["ocean_mask_2d"] = cached["ocean_mask_2d"]
+            if "ocean_mask_3d" in (getattr(cfg, "static3d_names", ()) or ()):
+                self.static_vars_np["ocean_mask_3d"] = cached["ocean_mask_3d"]
         else:
             # small coords -> safe to compute once
             self.lat_np = _to_f32_numpy(ds[self.lat_name])
             self.lon_np = _to_f32_numpy(ds[self.lon_name])
-            self.static_vars_np["ocean_mask_2d"] = self.ocean_mask_2d.numpy().astype(np.float32)
+            if "ocean_mask_2d" in cfg.static_names:
+                self.static_vars_np["ocean_mask_2d"] = self.ocean_mask_2d.numpy().astype(np.float32)
+            if "ocean_mask_3d" in (getattr(cfg, "static3d_names", ()) or ()):
+                self.static_vars_np["ocean_mask_3d"] = self.ocean_mask_3d.numpy().astype(np.float32)  # (L, H, W)
             # if "tos" in ds:
             #     # take first-time slice to build finite mask
             #     tos0 = ds["tos"].isel({self.time_name: 0}).data
