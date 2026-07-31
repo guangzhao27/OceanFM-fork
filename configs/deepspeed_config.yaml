@@ -39,7 +39,7 @@ xarray:
   atmosphere_var_2d_names: ['tas', 'pr']
   atmosphere_var_3d_names: ['ua', 'va', 'ta', 'hus', 'zg']
   external_stats_path: "/hpcgpfs01/scratch/nmaheshwa/OASIS-zarr/oasis_averaged_summary_statistics.nc"
-  train_frac: 0.03
+  train_frac: 0.97
   val_frac: 0.03
   normalise_inputs: true
   normalise_targets: true
@@ -61,7 +61,7 @@ xarray:
   - isobaricInhPa
   - depth
   level_num: 9
-  samples_per_epoch: 1000
+  samples_per_epoch: 
   data_paths: [
     #TODO add new paths here
   ]
@@ -223,6 +223,24 @@ training:
       # Logging
       steps_per_print: 10
       dump_state: false
+
+finetuning:
+  enabled: false
+  task: null
+  task_config_dir: configs/finetuning/tasks
+  target_mask_override: null
+  freeze_backbone: true
+  checkpoint_root: checkpoints
+  pretrained_checkpoint: null
+  resume_checkpoint_path: null
+  normalization_source: ${xarray.external_stats_path}
+  head:
+    num_leads: 12
+    dropout: 0.0
+  loss:
+    type: masked_huber
+    huber_delta: 1.0
+    nino34_index_weight: 0.0
 
 # Optuna tuning configuration (disabled for DeepSpeed runs)
 tuning:

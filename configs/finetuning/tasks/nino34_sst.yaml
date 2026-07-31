@@ -1,0 +1,22 @@
+task:
+  name: nino34_sst
+  input_variables:
+    - tos
+    - uas
+    - vas
+  input_region:
+    latitude_min: -20.0
+    latitude_max: 20.0
+    longitude_min: 0.0
+    longitude_max: 360.0
+  target_variables:
+    - tos
+  target_region:
+    latitude_min: -4.5
+    latitude_max: 4.5
+    longitude_min: 190.5
+    longitude_max: 239.5
+  target_mask: ocean
+  output_channels: 1
+  history: 12
+  horizon: 12
