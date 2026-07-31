@@ -31,7 +31,7 @@ echo "Training Files: $N"
 echo "Checkpoint: $checkpoint_path"
 echo "========================================"
 
-BASE="/sdcc/u/gzhao/scratch/OFM/zarr_files_with_wind"
+BASE="/sdcc/u/gzhao/scratch/OMIP-zarr"
 TRAIN_LIST=$BASE/train_file_list.txt
 TEST_LIST=$BASE/test_file_list.txt
 

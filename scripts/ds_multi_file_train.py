@@ -5,6 +5,7 @@ repo_root = Path(__file__).resolve().parent.parent
 print("Adding repo root to sys.path:", repo_root)
 sys.path.append(str(repo_root))
 import deepspeed
+import time
 
 # removed hydra import; use OmegaConf to load yaml directly
 from omegaconf import OmegaConf, DictConfig
@@ -19,7 +20,16 @@ from src.data.loaders import (
     )
 from src.train.aurora_train import train, train_with_validation,validate, test
 # removed: from configs.xarray_config import XarrayConfig
-from aurora.normalisation import locations, scales
+# from aurora.normalisation import locations, scales
+
+from aurora.normalisation import locations as aurora_locations, scales as aurora_scales
+from src.models.oasis.normalisation import locations as oasis_locations, scales as oasis_scales
+
+_STATS_TARGETS = [
+    (aurora_locations, aurora_scales),
+    (oasis_locations, oasis_scales),
+]
+
 import numpy as np
 import wandb
 import torch
@@ -32,6 +42,7 @@ def is_rank_zero():
         return True
     return dist.get_rank() == 0
 
+'''
 def aurora_stats_update(var_2d_dict, var_3d_dict, static_dict, levels):
     for v in var_2d_dict:
         locations[v] = var_2d_dict[v]['mean']
@@ -44,6 +55,178 @@ def aurora_stats_update(var_2d_dict, var_3d_dict, static_dict, levels):
         locations[v] = static_dict[v]['mean']
         scales[v] = static_dict[v]['std']
     return
+'''
+
+from src.models.oasis.normalisation import locations, scales
+
+# Register stats into OASIS and, if installed, Aurora.
+_stats_targets = [(locations, scales)]
+
+try:
+    from aurora.normalisation import (
+        locations as _aurora_locations,
+        scales as _aurora_scales,
+    )
+
+    if _aurora_locations is not locations:
+        _stats_targets.append(
+            (_aurora_locations, _aurora_scales)
+        )
+except Exception:
+    # Aurora not installed
+    pass
+
+
+def _level_key(var: str, level_val):
+    """
+    Match Aurora's level naming convention.
+    """
+    try:
+        lv = round(float(level_val), 3)
+        if lv.is_integer():
+            level_str = str(int(lv))
+        else:
+            level_str = str(lv).replace(".", "_")
+    except Exception:
+        level_str = str(level_val).replace(".", "_")
+
+    return f"{var}_{level_str}"
+
+
+
+# Updated function to work with patch
+def aurora_stats_update(var_2d_dict, var_3d_dict, static_dict):
+
+    for _loc, _sc in _stats_targets:
+
+        # 2D variables
+        for v, stats in var_2d_dict.items():
+            _loc[v] = stats["mean"]
+            _sc[v] = stats["std"]
+
+        # 3D variables
+        for v, stats in var_3d_dict.items():
+
+            levels = stats["levels"]
+
+            for i, level in enumerate(levels):
+                key = _level_key(v, level)
+
+                _loc[key] = stats["mean"][i]
+                _sc[key] = stats["std"][i]
+
+        # Static variables
+        for v, stats in static_dict.items():
+            _loc[v] = stats["mean"]
+            _sc[v] = stats["std"]
+
+# Below is a helper function that will work with the way OASIS expects to read statistics from the avg. summary statistics file for ocean levels
+#the patch below ensure that Aurora can recognize different depths because we are using soil atmos and ocean datasets with different depth levels. The patch will convert the depth levels to string format so that Aurora can recognize them correctly.
+def level_to_str(level):
+    return str(int(float(level)))
+
+def load_external_stats_for_aurora(stats_path, cfg):
+    import xarray as xr
+
+    summary_ds = xr.open_dataset(stats_path)
+
+    var_2d_dict = {}
+    var_3d_dict = {}
+    static_dict = {}
+
+    VERTICAL_DIMS = (
+        "ocean_depth",
+        "pressure",
+        "soil_depth",
+        "depth",
+        "deptht",
+        "lev",
+        "level",
+        "plev",
+    )
+
+    # ------------------------------------------------------------------
+    # 2D variables
+    # ------------------------------------------------------------------
+
+    for v in cfg.var_2d_names:
+        mean_var = f"{v}_mean"
+        std_var = f"{v}_std"
+
+        if mean_var in summary_ds and std_var in summary_ds:
+            var_2d_dict[v] = {
+                "mean": float(summary_ds[mean_var].values),
+                "std": float(summary_ds[std_var].values),
+            }
+
+    # ------------------------------------------------------------------
+    # 3D variables
+    # ------------------------------------------------------------------
+
+    for v in cfg.var_3d_names:
+
+        mean_var = f"{v}_mean"
+        std_var = f"{v}_std"
+
+        if mean_var not in summary_ds or std_var not in summary_ds:
+            continue
+
+        mean_da = summary_ds[mean_var]
+        std_da = summary_ds[std_var]
+
+        vertical_dim = next(
+            (d for d in VERTICAL_DIMS if d in mean_da.dims),
+            None,
+        )
+
+        if vertical_dim is None:
+            raise ValueError(
+                f"{mean_var} has no recognized vertical dimension. "
+                f"dims={mean_da.dims}"
+            )
+
+        levels = summary_ds[vertical_dim].values
+
+        var_3d_dict[v] = {
+            "mean": mean_da.values,
+            "std": std_da.values,
+            "levels": levels,
+        }
+
+    if not var_3d_dict:
+        raise ValueError(
+            "Could not find any 3D statistics in external stats file."
+        )
+
+    # ------------------------------------------------------------------
+    # Static variables
+    # ------------------------------------------------------------------
+
+    for v in getattr(cfg, "static_names", []):
+        mean_var = f"{v}_mean"
+        std_var = f"{v}_std"
+
+        if mean_var in summary_ds and std_var in summary_ds:
+            static_dict[v] = {
+                "mean": float(summary_ds[mean_var].values),
+                "std": float(summary_ds[std_var].values),
+            }
+
+    aurora_stats_update(
+        var_2d_dict,
+        var_3d_dict,
+        static_dict,
+    )
+
+    print(f"Loaded external Aurora stats from {stats_path}")
+
+    print("Example Aurora stats keys:")
+    for v, stats in var_3d_dict.items():
+        print(f"  {v}_{stats['levels'][0]}")
+        break
+
+    return var_2d_dict, var_3d_dict
+# End patch
 
 def dummy_var_stats(cfg):
     levels = [0, 10, 20, 30, 50, 75, 100, 125, 150, 200, 250, 300, 400, 500, 600,
@@ -65,7 +248,8 @@ def dummy_var_stats(cfg):
         
 
 
-    aurora_stats_update(external_stats_2d, external_stats_3d, static_stats, levels)
+    # aurora_stats_update(external_stats_2d, external_stats_3d, static_stats, levels)
+    aurora_stats_update(external_stats_2d, external_stats_3d, static_stats)
 
     return external_stats_2d, external_stats_3d
 
@@ -73,13 +257,17 @@ def dummy_var_stats(cfg):
 
 @hydra.main(version_base=None, config_path="../configs", config_name="deepspeed_config")
 def main(cfg: DictConfig):
-    if is_rank_zero():
-        print(OmegaConf.to_yaml(cfg))
+    #if is_rank_zero():
+    #    print(OmegaConf.to_yaml(cfg))
+
     # cfg is a DictConfig with sections `xarray` and `aurora_model`
     print(f"Current working directory: {os.getcwd()}")
     xcfg = cfg.xarray
     model_cfg = cfg.model_stages[cfg.aurora_model.stage]
     train_cfg = cfg.training
+    
+    #added the line below to call the patch!
+    load_external_stats_for_aurora(xcfg.external_stats_path, xcfg)
 
     # data_path = '/pscratch/sd/g/gzhao27/OFM/data/combined_ncar_cesm2_omip2_Omon_gr_v20190802_006201-012212.nc'
     data_paths = xcfg.data_paths
@@ -116,13 +304,34 @@ def main(cfg: DictConfig):
         print(f"val loader size: {len(val_loader.dataset)}")
         print(f"test loader size: {len(test_loader.dataset)}")
         print('loader built.')
+        sample_in, sample_tgt = next(iter(train_loader))
+        print(
+            "Runtime batch class (input):",
+            f"{sample_in.__class__.__module__}.{sample_in.__class__.__name__}",
+        )
+        print(
+            "Runtime batch class (target):",
+            f"{sample_tgt.__class__.__module__}.{sample_tgt.__class__.__name__}",
+        )
+        print(
+            "Runtime metadata class:",
+            f"{sample_in.metadata.__class__.__module__}.{sample_in.metadata.__class__.__name__}",
+            "packed_3d_pre_normalised=",
+            bool(getattr(sample_in.metadata, "packed_3d_pre_normalised", False)),
+        )
     
     # pass aurora model config to builder
     use_small = train_cfg.get('use_small_model', True)
     model = build_aurora_model(xcfg, model_cfg, use_small_model=use_small)
+    if is_rank_zero():
+        print(
+            "Runtime model class:",
+            f"{model.__class__.__module__}.{model.__class__.__name__}",
+        )
     
     total_params = sum(p.numel() for p in model.parameters())
     print(f"model built, Total parameters: {total_params/1e9:.2f} b")
+
 
 
     # Initialize wandb run based on config flag
@@ -131,7 +340,12 @@ def main(cfg: DictConfig):
     if wandb_enabled and is_rank_zero():
         wandb_project = str(getattr(cfg, 'wandb', {}).get('project', 'aurora-training'))
         wandb_name = cfg.wandb.run_name
+
+        print("Before wandb.init()")
+        t0 = time.time()
         wandb_run = wandb.init(project=wandb_project, name=wandb_name)
+        print(f"After wandb.init() ({time.time() - t0:.1f}s)")
+
         print(f"WandB starting running")
         log_dir = wandb_run.dir
         print(f"  Log Path: {log_dir}")
@@ -141,6 +355,7 @@ def main(cfg: DictConfig):
         val_loader=val_loader,
         model=model,
         epochs=train_cfg.epochs,
+        max_steps=getattr(train_cfg, 'max_steps', None),
         val_every=train_cfg.val_every,
         log_every=train_cfg.get('log_every', 10),  # Default to 10 if not specified
         lr=train_cfg.lr,

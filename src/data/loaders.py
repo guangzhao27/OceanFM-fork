@@ -1,5 +1,5 @@
 from typing import Dict, Tuple, List, Optional
-from aurora import Batch, Metadata
+from src.models.oasis import Batch, Metadata
 import glob as _glob
 import os as _os
 import torch
@@ -10,9 +10,17 @@ from configs.xarray_config import XarrayConfig
 import xarray as xr
 from torch.utils.data.distributed import DistributedSampler
 import torch.distributed as dist
+from src.data.vertical_packing import (
+    PACKED_LEVEL_COORDS,
+    PACKED_LEVEL_COUNT,
+    validate_packed_tensor,
+)
+
+_collate_debug_printed = False
 
 def collate_xarray_aurora(batch: List[Tuple[dict, dict]]) -> Tuple[Batch, Batch]:
     def stack_side(side_dicts: List[dict]) -> Batch:
+        global _collate_debug_printed
         # stack each tensor along batch dim; assume same keys per sample
         # 1) surf / atmos
         def stack_var_dict(list_of_var_dicts: List[Dict[str, torch.Tensor]]) -> Dict[str, torch.Tensor]:
@@ -24,8 +32,41 @@ def collate_xarray_aurora(batch: List[Tuple[dict, dict]]) -> Tuple[Batch, Batch]
             return out
 
         surf_stacked  = stack_var_dict([d["var_2ds"]  for d in side_dicts])
+        surf_masks_stacked = stack_var_dict([d["var_2d_masks"] for d in side_dicts])
         atmos_stacked = stack_var_dict([d["var_3ds"] for d in side_dicts])
+        atmos_masks_stacked = stack_var_dict([d["var_3d_masks"] for d in side_dicts])
         static_vars   = side_dicts[0]["static_vars"]    # identical across batch
+
+        for name, tensor in surf_stacked.items():
+            mask = surf_masks_stacked[name]
+            if mask.shape != tensor.shape:
+                raise ValueError(
+                    f"Surface mask '{name}' must match tensor shape; "
+                    f"mask={tuple(mask.shape)}, tensor={tuple(tensor.shape)}."
+                )
+            if mask.dtype != torch.bool:
+                raise ValueError(f"Surface mask '{name}' must be boolean.")
+            if not torch.isfinite(tensor).all():
+                raise ValueError(f"Surface tensor '{name}' contains NaN or Inf after preprocessing.")
+
+        for name, tensor in atmos_stacked.items():
+            mask = atmos_masks_stacked[name]
+            if tensor.dim() != 5:
+                raise ValueError(
+                    f"Packed 3D tensor '{name}' must be 5D (B,T,C,H,W); got shape {tuple(tensor.shape)}"
+                )
+            if int(tensor.shape[2]) != PACKED_LEVEL_COUNT:
+                raise ValueError(
+                    f"Packed 3D tensor '{name}' must have C={PACKED_LEVEL_COUNT}; got C={int(tensor.shape[2])}."
+                )
+            if mask.shape != tensor.shape:
+                raise ValueError(
+                    f"Packed 3D mask '{name}' must match tensor shape; "
+                    f"mask={tuple(mask.shape)}, tensor={tuple(tensor.shape)}."
+                )
+            if mask.dtype != torch.bool:
+                raise ValueError(f"Packed 3D mask '{name}' must be boolean.")
+            validate_packed_tensor(tensor, name, mask=mask)
         
         
         # change time of days to datetime objects
@@ -37,16 +78,38 @@ def collate_xarray_aurora(batch: List[Tuple[dict, dict]]) -> Tuple[Batch, Batch]
 
         lat = side_dicts[0]["metadata"]["lat"]
         lon = side_dicts[0]["metadata"]["lon"]
-        levels = tuple(side_dicts[0]["metadata"]["levels"])
+        levels = PACKED_LEVEL_COORDS
+
+        if not _collate_debug_printed:
+            rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+            if rank == 0:
+                atmos_channel_sizes = {
+                    k: int(v.shape[2]) if v.dim() >= 3 else -1
+                    for k, v in atmos_stacked.items()
+                }
+                print(
+                    "[collate_xarray_aurora] levels="
+                    f"{levels} | atmos_channel_sizes={atmos_channel_sizes}"
+                )
+            _collate_debug_printed = True
 
         meta = Metadata(
             lat=lat,
             lon=lon,
             time=tuple(times),               
             atmos_levels=levels,
+            packed_3d_pre_normalised=True,
         )
-        return Batch(surf_vars=surf_stacked, atmos_vars=atmos_stacked,
-                     static_vars=static_vars, metadata=meta)
+        batch_obj = Batch(
+            surf_vars=surf_stacked,
+            atmos_vars=atmos_stacked,
+            static_vars=static_vars,
+            metadata=meta,
+        )
+        # Temporary side channel for smoke tests while Aurora path remains unchanged.
+        batch_obj.surf_masks = surf_masks_stacked
+        batch_obj.atmos_masks = atmos_masks_stacked
+        return batch_obj
 
     ins  = [b[0] for b in batch]
     tgts = [b[1] for b in batch]
@@ -117,6 +180,10 @@ def build_train_val_test_from_filepaths(
     external_stats_path: str,
     ocean_mask_2d_path: str,
     ocean_mask_3d_path: str,
+    land_mask_2d_path: Optional[str] = None,
+    land_mask_3d_path: Optional[str] = None,
+    atmosphere_mask_2d_path: Optional[str] = None,
+    atmosphere_mask_3d_path: Optional[str] = None,
 ) -> Dict[str, Dataset]:
     full_ds = MultiXarrayNextStep(
         file_paths,
@@ -124,6 +191,8 @@ def build_train_val_test_from_filepaths(
         external_stats_path=external_stats_path,
         ocean_mask_2d_path=ocean_mask_2d_path,
         ocean_mask_3d_path=ocean_mask_3d_path,
+        land_mask_2d_path=land_mask_2d_path,
+        land_mask_3d_path=land_mask_3d_path,
         normalise_inputs=xcfg.normalise_inputs,
         normalise_targets=xcfg.normalise_targets,
     )
@@ -187,6 +256,10 @@ def build_loader_from_xarray(
             external_stats_path=xcfg.external_stats_path,
             ocean_mask_2d_path=xcfg.ocean_mask_2d_path,
             ocean_mask_3d_path=xcfg.ocean_mask_3d_path,
+            land_mask_2d_path=xcfg.land_mask_2d_path,
+            land_mask_3d_path=xcfg.land_mask_3d_path,
+            atmosphere_mask_2d_path=getattr(xcfg, "atmosphere_mask_2d_path", None),
+            atmosphere_mask_3d_path=getattr(xcfg, "atmosphere_mask_3d_path", None),
             normalise_inputs=xcfg.normalise_inputs,
             normalise_targets=xcfg.normalise_targets,
         )
@@ -208,6 +281,10 @@ def build_single_gpu_loader_from_filepaths(
     external_stats_path: str = "",
     ocean_mask_2d_path: str = "",
     ocean_mask_3d_path: str = "",
+    land_mask_2d_path: str = "",
+    land_mask_3d_path: str = "",
+    atmosphere_mask_2d_path: Optional[str] = None,
+    atmosphere_mask_3d_path: Optional[str] = None,
     shuffle: bool = False,
 ) -> DataLoader:
     """Build a single-GPU DataLoader from a file path (not distributed)."""
@@ -218,6 +295,8 @@ def build_single_gpu_loader_from_filepaths(
         external_stats_path=external_stats_path,
         ocean_mask_2d_path=ocean_mask_2d_path,
         ocean_mask_3d_path=ocean_mask_3d_path,
+        land_mask_2d_path=land_mask_2d_path,
+        land_mask_3d_path=land_mask_3d_path,
         normalise_inputs=xcfg.normalise_inputs,
         normalise_targets=xcfg.normalise_targets,
     )
@@ -241,6 +320,10 @@ def build_train_val_test_dataloaders(
     external_stats_path: str, 
     ocean_mask_2d_path: str,
     ocean_mask_3d_path: str,
+    land_mask_2d_path: Optional[str] = None,
+    land_mask_3d_path: Optional[str] = None,
+    atmosphere_mask_2d_path: Optional[str] = None,
+    atmosphere_mask_3d_path: Optional[str] = None,
     batch_size: int = 4,
     num_workers: int = 0,
     sampling_rate: float = 1.0,
@@ -254,6 +337,10 @@ def build_train_val_test_dataloaders(
         external_stats_path=external_stats_path,
         ocean_mask_2d_path=ocean_mask_2d_path,
         ocean_mask_3d_path=ocean_mask_3d_path,
+        land_mask_2d_path=land_mask_2d_path,
+        land_mask_3d_path=land_mask_3d_path,
+        atmosphere_mask_2d_path=atmosphere_mask_2d_path,
+        atmosphere_mask_3d_path=atmosphere_mask_3d_path,
     )
     train_dataset = datasets["train"]
     val_dataset = datasets["val"]

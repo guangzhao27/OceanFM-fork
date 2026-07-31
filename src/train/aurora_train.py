@@ -13,6 +13,18 @@ import torch.distributed as dist
 from pathlib import Path
 from deepspeed.profiling.flops_profiler import FlopsProfiler
 import numpy as np
+import re
+
+
+def _sync_stop_flag(stop_local: bool, device: torch.device | str | int) -> bool:
+    """Synchronize a boolean stop flag so all distributed ranks stop together."""
+    if not dist.is_initialized():
+        return stop_local
+
+    dev = torch.device(device) if not isinstance(device, torch.device) else device
+    flag = torch.tensor(1 if stop_local else 0, dtype=torch.int32, device=dev)
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+    return bool(flag.item())
 
 # def train(
 #     loader: DataLoader,
@@ -70,6 +82,57 @@ def _is_rank_zero():
     if not dist.is_initialized():
         return True
     return dist.get_rank() == 0
+
+
+def _resolve_resume_target(resume_checkpoint_path: str) -> tuple[str, Optional[str]]:
+    """Resolve DeepSpeed checkpoint load_dir/tag from a user-provided resume path.
+
+    Supports either:
+    - a checkpoint run directory (contains `latest`, `best_model`, `global_step*`), or
+    - a specific checkpoint tag directory (e.g. `.../global_step2000`).
+    """
+    checkpoint_path = Path(resume_checkpoint_path)
+
+    # If a specific tag directory is provided, it contains rank shard files.
+    if checkpoint_path.is_dir():
+        has_rank_shards = any(checkpoint_path.glob("mp_rank_*_model_states.pt"))
+        has_zero_shards = any(checkpoint_path.glob("zero_*_optim_states.pt"))
+        if has_rank_shards or has_zero_shards:
+            return str(checkpoint_path.parent), checkpoint_path.name
+
+        # Treat as checkpoint run directory.
+        latest_file = checkpoint_path / "latest"
+        if latest_file.is_file():
+            latest_tag = latest_file.read_text(encoding="utf-8").strip()
+            if latest_tag:
+                return str(checkpoint_path), latest_tag
+
+        if (checkpoint_path / "best_model").is_dir():
+            return str(checkpoint_path), "best_model"
+
+        global_step_tags = [
+            p.name
+            for p in checkpoint_path.iterdir()
+            if p.is_dir() and re.match(r"^global_step\d+$", p.name)
+        ]
+        if global_step_tags:
+            # Pick the numerically largest global-step checkpoint.
+            global_step_tags.sort(key=lambda t: int(t.replace("global_step", "")))
+            return str(checkpoint_path), global_step_tags[-1]
+
+        final_step_tags = [
+            p.name
+            for p in checkpoint_path.iterdir()
+            if p.is_dir() and re.match(r"^final_max_steps_\d+$", p.name)
+        ]
+        if final_step_tags:
+            final_step_tags.sort(key=lambda t: int(t.replace("final_max_steps_", "")))
+            return str(checkpoint_path), final_step_tags[-1]
+
+        return str(checkpoint_path), None
+
+    # Fallback: assume the path points to a specific tag entry.
+    return str(checkpoint_path.parent), checkpoint_path.name
 
 
 def validate(
@@ -272,6 +335,18 @@ def test(
             if ds_engine is not None:
                 batch_in = batch_in.to(current_device)
                 batch_tgt = batch_tgt.to(current_device)
+                
+                #added for debugging
+                print("STATIC VARS")
+                for k, v in batch_in.static_vars.items():
+                    print(k, v.shape)
+                
+                print("\nATMOS VARS")
+                for k, v in batch_in.atmos_vars.items():
+                    print(k, v.shape)
+                #end debug line
+
+
                 pred = ds_engine(batch_in)
                 loss = next_step_loss(pred, batch_tgt)
                 metrics = next_step_metrics(pred, batch_tgt)
@@ -411,7 +486,7 @@ def train(
         #     # pred = model.forward(batch_in)
         #     # loss = next_step_loss(pred, batch_tgt)
         
-        loss = train_step(
+        train_result = train_step(
             model=model,
             opt=optimizer,
             batch_in=batch_in,
@@ -421,6 +496,12 @@ def train(
             use_bf16=use_bf16,
             ds_engine=ds_engine,
         )
+        if train_result is None:
+            raise RuntimeError(
+                "train_step returned None; every execution branch must return "
+                "(loss, did_optimizer_step)."
+            )
+        loss, _ = train_result
         
         total_loss += loss.item()
                 
@@ -466,39 +547,51 @@ def train_step(
     ds_engine = None,
     exclude_vars = None,
 ):
-    print(ds_engine)
+    did_optimizer_step = False
     if ds_engine is not None:
         batch_in = batch_in.to(ds_engine.local_rank)
         batch_tgt = batch_tgt.to(ds_engine.local_rank)
+
+        print("\n=== Batch contents ===")
+        print("Surface vars:", list(batch_in.surf_vars.keys()))
+        print("Atmos vars :", list(batch_in.atmos_vars.keys()))
+
+        before_step = int(getattr(ds_engine, "global_steps", 0))
+
         pred = ds_engine(batch_in) # TODO: aurora not support bf16, need a wrapper function
         loss = next_step_loss(pred, batch_tgt, exclude_vars=exclude_vars)
         ds_engine.backward(loss)
         ds_engine.step()
-    else:
-        batch_in = batch_in.to(device)
-        batch_tgt = batch_tgt.to(device)
-        with (
-            torch.amp.autocast(
-                device_type="cuda",
-                dtype=torch.bfloat16,
-            )
-            if use_bf16
-            else contextlib.nullcontext()
-        ):
-            pred = model.forward(batch_in)
-            loss = next_step_loss(pred, batch_tgt, exclude_vars=exclude_vars)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
-            opt.step()
-    
-    return loss
+
+        did_optimizer_step = int(getattr(ds_engine, "global_steps", before_step)) > before_step
+
+        return loss, did_optimizer_step
+
+    batch_in = batch_in.to(device)
+    batch_tgt = batch_tgt.to(device)
+    with (
+        torch.amp.autocast(
+            device_type="cuda",
+            dtype=torch.bfloat16,
+        )
+        if use_bf16
+        else contextlib.nullcontext()
+    ):
+        pred = model.forward(batch_in)
+        loss = next_step_loss(pred, batch_tgt, exclude_vars=exclude_vars)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
+        opt.step()
+
+    return loss, True
 
 def train_with_validation(
     train_loader: DataLoader,
     val_loader: DataLoader,
     model,
     epochs: int = 100,
+    max_steps: Optional[int] = None,
     val_every: int = 5000,
     log_every: int = 1000,
     lr: float = 3e-4,
@@ -521,6 +614,7 @@ def train_with_validation(
         val_loader: Validation DataLoader
         model: Model to train
         epochs: Number of training epochs
+        max_steps: Optional optimizer-step cap. None means epoch-based behavior.
         val_every: Validate every N steps
         log_every: Log every N steps
         lr: Learning rate
@@ -535,26 +629,42 @@ def train_with_validation(
     Returns:
         Tuple[model, best_val_loss, best_checkpoint_path, ds_engine]
     """
+    if max_steps is not None:
+        max_steps = int(max_steps)
+        if max_steps <= 0:
+            raise ValueError(
+                f"Invalid training.max_steps={max_steps}. Use null for epoch-based training, "
+                "or a positive integer for optimizer-step-capped training."
+            )
     
     opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.05)
     ds_engine = None
     if ds_train_cfg is not None and ds_train_cfg.get('enabled', False):
         # Convert OmegaConf DictConfig to plain dict for DeepSpeed
         ds_config = OmegaConf.to_container(ds_train_cfg.config, resolve=True)
+        print(f"[Rank {dist.get_rank()}] Before deepspeed.initialize()", flush=True)
         ds_engine, opt, _, _ = deepspeed.initialize(
             model=model,
             optimizer=opt,
             model_parameters=model.parameters(),
             config=ds_config,
         )
+        print(f"[Rank {dist.get_rank()}] After deepspeed.initialize()", flush=True)
         print("Initialized DeepSpeed engine.")
         print("ZeRO enabled:", ds_engine.zero_optimization())
         print("ZeRO stage:", ds_engine.zero_optimization_stage())
+
+    stop_sync_device = torch.device("cpu")
+    if ds_engine is not None and torch.cuda.is_available():
+        stop_sync_device = torch.device(f"cuda:{ds_engine.local_rank}")
+    elif torch.cuda.is_available() and (device is not None and str(device).startswith("cuda")):
+        stop_sync_device = torch.device(device)
     
     best_val_loss = float('inf')
     best_ckpt_path = None
     global_step = 0
     start_epoch = 0
+    next_epoch_to_run = 0
 
     # Prepare checkpoint directory
     ckpt_dir = Path(__file__).resolve().parents[2] / f'checkpoints/{run_name}'
@@ -562,24 +672,98 @@ def train_with_validation(
     
     # Load checkpoint if resume path is provided
     if resume_checkpoint_path is not None and os.path.exists(resume_checkpoint_path):
+        if ds_engine is None:
+            raise ValueError(
+                "resume_checkpoint_path requires DeepSpeed to be enabled "
+                "(training.deepspeed.enabled=true)."
+            )
+
+        checkpoint_root, checkpoint_tag = _resolve_resume_target(resume_checkpoint_path)
+
         if _is_rank_zero():
-            print(f"Loading checkpoint from: {resume_checkpoint_path}")
-        
-        _, client_state = ds_engine.load_checkpoint(
-            resume_checkpoint_path,
+            print(f"Loading checkpoint from: {checkpoint_root} (tag={checkpoint_tag})")
+
+        load_path, client_state = ds_engine.load_checkpoint(
+            load_dir=checkpoint_root,
+            tag=checkpoint_tag,
             load_optimizer_states=True,
-            load_lr_scheduler_states=False,
+            load_lr_scheduler_states=True,
         )
-        
-        if client_state is not None:
-            global_step = client_state.get('global_step', 0)
-            start_epoch = client_state.get('epoch', 0)
-            best_val_loss = client_state.get('best_val_loss', float('inf'))
-            
-            if _is_rank_zero():
-                print(f"Resumed from checkpoint: global_step={global_step}, epoch={start_epoch}, best_val_loss={best_val_loss:.4f}")
+
+        if load_path is None:
+            raise ValueError(
+                f"Failed to load checkpoint from {checkpoint_root} "
+                f"with tag {checkpoint_tag}. "
+                "If passing a run directory, ensure it contains `latest`, "
+                "`best_model`, or `global_step*` checkpoint subdirectories."
+            )
+
+        checkpoint_state = None
+        if client_state:
+            checkpoint_epoch = int(client_state.get("epoch", 0))
+            global_step = int(client_state.get("global_step", 0))
+            best_val_loss = float(
+                client_state.get(
+                    "best_val_loss",
+                    client_state.get("best_val", float("inf")),
+                )
+            )
         else:
-            raise ValueError("No client_state found in the checkpoint to resume training state.")
+            checkpoint_state = torch.load(
+                Path(load_path) / "mp_rank_00_model_states.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+
+            checkpoint_epoch = int(checkpoint_state.get("epoch", 0))
+            global_step = int(
+                checkpoint_state.get(
+                    "global_step",
+                    checkpoint_state.get("global_steps", 0),
+                )
+            )
+            best_val_loss = float(
+                checkpoint_state.get("best_val_loss", float("inf"))
+            )
+
+        meta = dict(checkpoint_state or {})
+        if client_state:
+            meta.update(client_state)
+
+        start_epoch = checkpoint_epoch
+        checkpoint_batch_idx = meta.get("batch_idx", None)
+        checkpoint_at_epoch_end = bool(meta.get("checkpoint_at_epoch_end", False))
+
+        # Prefer explicit resume cursor when present.
+        saved_next_epoch = meta.get("next_epoch_to_run", None)
+        if saved_next_epoch is not None:
+            next_epoch_to_run = int(saved_next_epoch)
+        else:
+            # If batch position is available, infer end-of-epoch robustly.
+            if checkpoint_batch_idx is not None:
+                try:
+                    checkpoint_at_epoch_end = checkpoint_at_epoch_end or (
+                        int(checkpoint_batch_idx) >= (len(train_loader) - 1)
+                    )
+                except Exception:
+                    pass
+
+            # Conservative default for older checkpoints with no cursor metadata:
+            # resume from the same epoch to avoid skipping unfinished data.
+            next_epoch_to_run = checkpoint_epoch + 1 if checkpoint_at_epoch_end else checkpoint_epoch
+
+        next_epoch_to_run = max(0, min(int(next_epoch_to_run), int(epochs)))
+        remaining_epochs = max(0, int(epochs) - int(next_epoch_to_run))
+
+        if _is_rank_zero():
+            print(
+                f"Resumed from epoch={checkpoint_epoch}, "
+                f"next_epoch_to_run={next_epoch_to_run}, "
+                f"checkpoint_at_epoch_end={checkpoint_at_epoch_end}, "
+                f"checkpoint_batch_idx={checkpoint_batch_idx}, "
+                f"remaining_epochs={remaining_epochs}, "
+                f"global_step={global_step}, best_val_loss={best_val_loss}"
+            )
         # Restore random seed for reproducibility
         torch.manual_seed(global_step)
         np.random.seed(global_step)
@@ -600,7 +784,8 @@ def train_with_validation(
         print("val_metrics loss:", val_metrics["loss"])
         return model, val_metrics["loss"], ckpt_dir, ds_engine
     
-    for step in range(start_epoch, epochs):
+    for step in range(next_epoch_to_run, epochs):
+        stop_training = False
         print(step)
         if hasattr(train_loader, 'sampler') and hasattr(train_loader.sampler, 'set_epoch'):
             train_loader.sampler.set_epoch(step)
@@ -618,15 +803,14 @@ def train_with_validation(
         
         for batch_idx, (batch_in, batch_tgt) in enumerate(train_loader):
             
-            if global_step % log_every == 0:
+            if torch.cuda.is_available() and global_step % log_every == 0:
                 torch.cuda.reset_peak_memory_stats()
             
             start_time = time.time()
             
             # # Profile FLOPs for this step
             # prof.start_profile()
-            print('start train step')
-            loss = train_step(
+            train_result = train_step(
                 model=model,
                 opt=opt,
                 batch_in=batch_in,
@@ -637,15 +821,27 @@ def train_with_validation(
                 ds_engine=ds_engine,
                 exclude_vars=exclude_vars,
             )
+            if train_result is None:
+                raise RuntimeError(
+                    "train_step returned None; every execution branch must return "
+                    "(loss, did_optimizer_step)."
+                )
+            loss, did_optimizer_step = train_result
             
             # prof.stop_profile()
             # step_flops = prof.get_total_flops()
             step_time = time.time() - start_time
+
+            if not did_optimizer_step:
+                continue
             
             step_loss = loss.item()
             log_loss += step_loss
             log_steps += 1
-            global_step += 1    
+            if ds_engine is not None:
+                global_step = int(ds_engine.global_steps)
+            else:
+                global_step += 1
             # total_flops_global += step_flops
             # log_flops += step_flops
             log_time += step_time
@@ -688,35 +884,73 @@ def train_with_validation(
                 )
                 
                 # Save checkpoint with state info for resuming
-                ds_engine.save_checkpoint(
-                    ckpt_dir,
-                    tag=f"global_step{global_step}",
-                    client_state={
-                        'global_step': global_step,
-                        'epoch': step,
-                        'best_val_loss': best_val_loss,
-                    }
-                )
+                if ds_engine is not None:
+                    checkpoint_at_epoch_end = (batch_idx == len(train_loader) - 1)
+                    resume_cursor_epoch = step + 1 if checkpoint_at_epoch_end else step
+                    ds_engine.save_checkpoint(
+                        ckpt_dir,
+                        tag=f"global_step{global_step}",
+                        client_state={
+                            'global_step': global_step,
+                            'epoch': step,
+                            'next_epoch_to_run': resume_cursor_epoch,
+                            'batch_idx': batch_idx,
+                            'checkpoint_at_epoch_end': checkpoint_at_epoch_end,
+                            'best_val_loss': best_val_loss,
+                        }
+                    )
                 
                 # Save best model
                 if val_metrics["loss"] < best_val_loss:
                     best_val_loss = val_metrics["loss"]
                     print(f"New best validation loss: {best_val_loss:.4f}")
-                    ds_engine.save_checkpoint(
-                        ckpt_dir,
-                        tag="best_model",
-                        client_state={
-                            'global_step': global_step,
-                            'epoch': step,
-                            'best_val_loss': best_val_loss,
-                        }
-                    )
-                    best_ckpt_path = ckpt_dir / "best_model"
+                    if ds_engine is not None:
+                        ds_engine.save_checkpoint(
+                            ckpt_dir,
+                            tag="best_model",
+                            client_state={
+                                'global_step': global_step,
+                                'epoch': step,
+                                'next_epoch_to_run': resume_cursor_epoch,
+                                'batch_idx': batch_idx,
+                                'checkpoint_at_epoch_end': checkpoint_at_epoch_end,
+                                'best_val_loss': best_val_loss,
+                            }
+                        )
+                        best_ckpt_path = ckpt_dir / "best_model"
                 
                 if ds_engine is not None:
                     ds_engine.train()
                 else:
                     model.train()
+
+            if max_steps is not None and global_step >= max_steps:
+                if _is_rank_zero():
+                    print(
+                        f"Reached training.max_steps={max_steps} at optimizer step {global_step}. "
+                        "Stopping training."
+                    )
+                if ds_engine is not None:
+                    ds_engine.save_checkpoint(
+                        ckpt_dir,
+                        tag=f"final_max_steps_{global_step}",
+                        client_state={
+                            'global_step': global_step,
+                            'epoch': step,
+                            'next_epoch_to_run': step,
+                            'batch_idx': batch_idx,
+                            'checkpoint_at_epoch_end': False,
+                            'best_val_loss': best_val_loss,
+                        }
+                    )
+                stop_training = True
+
+            stop_training = _sync_stop_flag(stop_training, stop_sync_device)
+            if stop_training:
+                break
+
+        if stop_training:
+            break
         
         # avg_flops_per_sec = total_flops_global / (global_step * (step_time if step_time > 0 else 1.0)) if global_step > 0 else 0.0
         # print(f"Epoch {step} completed | avg train loss {avg_log_loss:.4f} | total FLOPs {total_flops_global:.2e} | avg FLOPs/sec {avg_flops_per_sec:.2e}")

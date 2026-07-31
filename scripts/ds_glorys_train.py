@@ -113,6 +113,7 @@ def main(cfg: DictConfig) -> None:
         val_loader=val_loader,
         model=model,
         epochs=train_cfg.epochs,
+        max_steps=getattr(train_cfg, "max_steps", None),
         val_every=train_cfg.val_every,
         log_every=int(train_cfg.get("log_every", 10)),
         lr=float(train_cfg.lr),

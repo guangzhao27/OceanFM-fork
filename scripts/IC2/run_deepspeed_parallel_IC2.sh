@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH -p csi
-#SBATCH -t 24:00:00
+#SBATCH -t 1-00:00:00
 #SBATCH --account csiml
 #SBATCH --nodes 2
 #SBATCH --ntasks-per-node 1
@@ -8,9 +8,9 @@
 #SBATCH --gres=gpu:4
 #SBATCH --nodelist=amphost[003-004]
 
-cd /sdcc/u/gzhao/scratch/OFM/OceanFM
+cd /hpcgpfs01/scratch/nmaheshwa/OceanFM
 source ~/.bashrc
-conda activate /sdcc/u/gzhao/scratch/conda/OFM
+conda activate OFM
 
 model_stage=$1 # XS, S, M
 lr=$2
@@ -24,7 +24,9 @@ run_name=$7 # Run name passed from submit_jobs.sh
 export PYTORCH_CUDA_ALLOC_CONF="max_split_size_mb:128,expandable_segments:True"
 
 # Set Triton cache to avoid NFS issues
-export TRITON_CACHE_DIR="/sdcc/u/gzhao/scratch/.triton"
+export TRITON_CACHE_DIR=/sdcc/u/nmaheshwa/scratch/triton_cache
+mkdir -p "$TRITON_CACHE_DIR"
+
 
 # get number of GPUs and nodes from slurm
 NUM_GPUS=$SLURM_GPUS_PER_NODE
@@ -50,16 +52,15 @@ echo "MASTER_ADDR = $MASTER_ADDR"
 echo "MASTER_PORT = $MASTER_PORT"
 echo "Run name: $run_name"
 echo ""
-
-BASE="/sdcc/u/gzhao/scratch/OFM/zarr_files_with_wind"
+BASE="/hpcgpfs01/scratch/nmaheshwa/OASIS-zarr"
 TRAIN_LIST=$BASE/train_file_list.txt
 TEST_LIST=$BASE/test_file_list.txt
 TRAIN_FILES=$(head -n $N $TRAIN_LIST | \
   sed "s|^|\"$BASE/|" | sed 's|$|"|' | \
   paste -sd, -)
 TEST_FILES=$(sed "s|^|\"$BASE/|" $TEST_LIST | sed 's|$|"|' | paste -sd, -)
-wandb offline
-
+# wandb online
+export WANDB_MODE=offline
 
 srun --ntasks=$NUM_NODES \
      --ntasks-per-node=1 \
@@ -69,19 +70,24 @@ srun --ntasks=$NUM_NODES \
          --rdzv_backend=c10d \
          --rdzv_endpoint=$MASTER_ADDR:$MASTER_PORT \
          scripts/ds_multi_file_train.py \
-            xarray.external_stats_path="$BASE/averaged_summary_statistics.nc" \
-            xarray.ocean_mask_2d_path="$BASE/2d_land_mask.nc" \
-            xarray.ocean_mask_3d_path="$BASE/3d_land_mask.nc" \
+            xarray.external_stats_path="$BASE/oasis_averaged_summary_statistics.nc" \
+            xarray.ocean_mask_2d_path="$BASE/masks/2d_valid_ocean_mask_from_data.nc" \
+            xarray.ocean_mask_3d_path="$BASE/masks/3d_valid_ocean_mask_from_data.nc" \
+            xarray.land_mask_2d_path="$BASE/masks/2d_land_mask.nc" \
+            xarray.land_mask_3d_path="$BASE/masks/3d_land_mask.nc" \
+            xarray.atmosphere_mask_2d_path="$BASE/masks/2d_atmosphere_mask.nc" \
+            xarray.atmosphere_mask_3d_path="$BASE/masks/3d_atmosphere_mask.nc" \
             "xarray.data_paths=[$TRAIN_FILES]" \
             "xarray.heldout_test_path=[$TEST_FILES]" \
             xarray.train_frac=0.8 \
             xarray.val_frac=0.1 \
             aurora_model.stage=$model_stage \
-            training.batch_size=16 \
+            training.batch_size=1 \
             training.lr=$lr \
-            training.epochs=$epochs \
-            training.val_every=2000 \
-            training.log_every=50 \
+            training.epochs=20 \
+            training.max_steps=3000 \
+            training.val_every=500 \
+            training.log_every=10 \
             wandb.run_name=$run_name \
             wandb.project=$project_name \
             xarray.normalise_inputs=true \

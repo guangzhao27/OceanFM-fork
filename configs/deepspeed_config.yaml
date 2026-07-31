@@ -2,33 +2,71 @@ hydra:
   job:
     chdir: false  # ← KEY FIX: Don't change directory
 xarray:
-  var_2d_names: ['tos', 'sos', 'zos', 'uas', 'vas', 'sithick', 'siconc']
-  var_3d_names: ['thetao', 'so', 'uo', 'vo']
+  var_2d_names: ['tos', 'zos', 'mrsos', 'tas', 'pr']
+  var_3d_names: ['thetao', 'so', 'uo', 'vo', 'tsl', 'ua', 'va', 'ta', 'hus', 'zg']
+  input_var_2d_names: ['tos', 'zos', 'mrsos', 'tas', 'pr']
+  input_var_3d_names: ['thetao', 'so', 'uo', 'vo', 'tsl', 'ua', 'va', 'ta', 'hus', 'zg']
+  target_var_2d_names: ['tos', 'zos', 'mrsos', 'tas', 'pr']
+  target_var_3d_names: ['thetao', 'so', 'uo', 'vo', 'tsl', 'ua', 'va', 'ta', 'hus', 'zg']
+  target_loss_weights_2d:
+    tos: 1.0
+    zos: 1.0
+    mrsos: 1.0
+    tas: 1.0
+    pr: 1.0
+  target_loss_weights_3d:
+    thetao: 1.0
+    so: 1.0
+    uo: 1.0
+    vo: 1.0
+    tsl: 1.0
+    ua: 1.0
+    va: 1.0
+    ta: 1.0
+    hus: 1.0
+    zg: 1.0
   static_names: ['ocean_mask_2d']
+  static3d_names: ['ocean_mask_3d']  # 3D static vars (e.g. 'ocean_mask_3d'); OASIS-only, empty by default
   exclude_vars_from_loss: ['uas', 'vas']  # Variables to exclude from loss calculation
-  ocean_mask_2d_path: "/pscratch/sd/g/gzhao27/OFM/data/sos_mask_time0.nc"
-  ocean_mask_3d_path: "/pscratch/sd/g/gzhao27/OFM/data/so_mask_time0.nc"
-  external_stats_path: "/pscratch/sd/g/gzhao27/OFM/data/summary_statistics.nc"
+  ocean_mask_2d_path: "/hpcgpfs01/scratch/nmaheshwa/OASIS-zarr/masks/2d_valid_ocean_mask_from_data.nc"
+  ocean_mask_3d_path: "/hpcgpfs01/scratch/nmaheshwa/OASIS-zarr/masks/3d_valid_ocean_mask_from_data.nc"
+  land_mask_2d_path: "/hpcgpfs01/scratch/nmaheshwa/OASIS-zarr/masks/2d_land_mask.nc"
+  land_mask_3d_path: "/hpcgpfs01/scratch/nmaheshwa/OASIS-zarr/masks/3d_land_mask.nc"
+  atmosphere_mask_2d_path: "/hpcgpfs01/scratch/nmaheshwa/OASIS-zarr/masks/2d_atmosphere_mask.nc"
+  atmosphere_mask_3d_path: "/hpcgpfs01/scratch/nmaheshwa/OASIS-zarr/masks/3d_atmosphere_mask.nc"
+  land_var_2d_names: ['mrsos']
+  land_var_3d_names: ['tsl']
+  atmosphere_var_2d_names: ['tas', 'pr']
+  atmosphere_var_3d_names: ['ua', 'va', 'ta', 'hus', 'zg']
+  external_stats_path: "/hpcgpfs01/scratch/nmaheshwa/OASIS-zarr/oasis_averaged_summary_statistics.nc"
   train_frac: 0.03
   val_frac: 0.03
   normalise_inputs: true
   normalise_targets: true
-  history: 2
-  horizon: 1
+  history: 12
+  horizon: 12
   step: 1
-  select_levels: null
-  time_dim_candidates: ['time', 'valid_time', 'datetime', 'step']
+  select_levels: [1000, 850, 600, 400, 250, 150, 70, 30, 10]
+  time_dim_candidates: ['time', 'valid_time', 'datetime', 'step'] 
   lat_dim_candidates: ['lat', 'latitude', 'y']
   lon_dim_candidates: ['lon', 'longitude', 'x']
-  level_dim_candidates: ['level', 'lev', 'plev', 'isobaricInhPa', 'depth']
-  level_num: 33
+  # level_dim_candidates: ['level', 'lev', 'plev', 'isobaricInhPa', 'depth']
+  level_dim_candidates:
+  - ocean_depth
+  - pressure
+  - soil_depth
+  - level
+  - lev
+  - plev
+  - isobaricInhPa
+  - depth
+  level_num: 9
   samples_per_epoch: 1000
   data_paths: [
-    "/pscratch/sd/g/gzhao27/OFM/data/combined_ncar_cesm2_omip2_Omon_gr_v20190802_006201-012212_2.zarr",
-    "/pscratch/sd/g/gzhao27/OFM/data/combined_ncar_cesm2_omip2_Omon_gr_v20190802_006201-012212.zarr",
+    #TODO add new paths here
   ]
   heldout_test_path: null
-
+    
 aurora_model:
   stage: S
   # encoder_depths: [2, 4, 2]
@@ -56,7 +94,7 @@ model_stages:
     num_heads: 2
     bf_16_mode: false
     stabilise_time_agg: false
-    max_history_size: 2
+    max_history_size: 12
   XXS:
     encoder_depths: [1, 1, 1]
     decoder_depths: [1, 1, 1]
@@ -68,7 +106,7 @@ model_stages:
     num_heads: 2
     bf_16_mode: false
     stabilise_time_agg: false
-    max_history_size: 2
+    max_history_size: 12
   XS:
     encoder_depths: [1, 2, 1]
     decoder_depths: [1, 2, 1]
@@ -80,7 +118,7 @@ model_stages:
     num_heads: 4
     bf_16_mode: false
     stabilise_time_agg: false
-    max_history_size: 2
+    max_history_size: 12
   S:
     encoder_depths: [2, 4, 2]
     decoder_depths: [2, 4, 2]
@@ -92,7 +130,7 @@ model_stages:
     num_heads: 8
     bf_16_mode: false
     stabilise_time_agg: false
-    max_history_size: 2
+    max_history_size: 12
   
   M:
     encoder_depths: [4, 8, 4]
@@ -105,7 +143,7 @@ model_stages:
     num_heads: 16
     bf_16_mode: false
     stabilise_time_agg: false
-    max_history_size: 2
+    max_history_size: 12
   
   L:
     encoder_depths: [6, 8, 10]
@@ -118,12 +156,13 @@ model_stages:
     num_heads: 16
     bf_16_mode: false
     stabilise_time_agg: false
-    max_history_size: 2
+    max_history_size: 12
 
 training:
   validate_only: false
   epochs: 20
-  val_every: 100  # Validate every N training steps (not epochs)
+  max_steps: 3000 
+  val_every: 500  # Validate every N training steps (not epochs)
   log_every: 10  # Log training metrics every N training steps
   lr: 3e-4
   sampling_rate: 1.0
@@ -132,9 +171,10 @@ training:
   num_workers: 0
   use_bf16: true
   use_small_model: false  # Use full Aurora model
-  resume_checkpoint_path: null  # Path to resume checkpoint
+  resume_checkpoint_path: null
   save_checkpoint_path: "./checkpoints"  # Path to save checkpoints
-  checkpoint_tag: null           # DeepSpeed checkpoint tag (e.g. global_step56000)
+  # checkpoint_tag: "latest" # DeepSpeed checkpoint tag (e.g. global_step56000)
+  checkpoint_tag: null  # DeepSpeed checkpoint tag (e.g. global_step56000)
   max_rollout_steps: 12          # Number of autoregressive forecast steps to evaluate
   rollout_stride: 1              # Stride between rollout starting points
   max_rollout_samples: 0         # Cap number of starting points (0 = evaluate all)

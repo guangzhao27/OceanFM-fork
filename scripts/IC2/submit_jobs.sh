@@ -1,8 +1,17 @@
 #!/bin/bash
+#!/bin/bash
+#SBATCH --account=csiml
+#SBATCH --partition=csi
+#SBATCH --qos=csi
+#SBATCH --job-name=oceanfm_train
+#SBATCH --nodes=2
+#SBATCH --time=23:00:00
+#SBATCH --mail-user=your.email@bnl.gov
+#SBATCH --mail-type=BEGIN,END,FAIL
 
-cd /sdcc/u/gzhao/scratch/OFM/OceanFM
+cd /hpcgpfs01/scratch/nmaheshwa/OceanFM 
 source ~/.bashrc
-conda activate /sdcc/u/gzhao/scratch/conda/OFM
+conda activate OFM
 
 #========================================
 # Configuration
@@ -11,13 +20,14 @@ model_stage_list=("S")  # For testing purposes, limit to S
 lr_list=("5e-4")  # For testing purposes, limit to 3e-4
 N_list=("14")  # For testing purposes, limit to N=14
 
-project_name="ofm_omip_3d_only"  # For testing purposes
+project_name="ofm_omip_oasis_3d_only"  # For testing purposes
 CHECKPOINT_DIR="./checkpoints"  # Directory where DeepSpeed checkpoints are saved
-MAX_RESUBMIT_ATTEMPTS=5  # Max number of times to resubmit if training doesn't complete
+#MAX_RESUBMIT_ATTEMPTS=5  # Max number of times to resubmit if training doesn't complete
+MAX_RESUBMIT_ATTEMPTS=1  # Max number of times to resubmit if training doesn't complete
 LOG_DIR="./logs"  # Directory to store job logs and status
 
-resume_checkpoint_path="/sdcc/u/gzhao/scratch/OFM/OceanFM/checkpoints/wmb_20260304_232056_S_5e-4_14_attempt_1_no_vos"
-# resume_checkpoint_path=null 
+# resume_checkpoint_path="/sdcc/u/gzhao/scratch/OFM/OceanFM/checkpoints/wmb_20260304_232056_S_5e-4_14_attempt_1_no_vos"
+resume_checkpoint_path=null 
 epochs=20 # epochs should continue to passed the checkpoint saved number of steps
 
 #========================================
@@ -138,8 +148,14 @@ submit_and_monitor_job() {
     fi
     
     # Submit job and capture job ID
-    local job_output=$(sbatch scripts/IC2/run_deepspeed_parallel_IC2.sh \
-        $model_stage $lr $n $project_name "$current_resume_checkpoint" $epochs "$run_name")
+    # local job_output=$(sbatch scripts/IC2/run_deepspeed_parallel_IC2.sh \
+    #     $model_stage $lr $n $project_name "$current_resume_checkpoint" $epochs "$run_name")
+    local job_output=$(sbatch \
+    --mail-user=nmaheshwa@bnl.gov \
+    --mail-type=END,FAIL \
+    scripts/IC2/run_deepspeed_parallel_IC2.sh \
+    "$model_stage" "$lr" "$n" "$project_name" \
+    "$current_resume_checkpoint" "$epochs" "$run_name")
     
     local job_id=$(echo "$job_output" | grep -oP 'Submitted batch job \K\d+')
     echo "Job ID: $job_id submitted"
