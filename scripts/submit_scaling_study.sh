@@ -1,49 +1,110 @@
 #!/bin/bash
-#SBATCH -p csi
-#SBATCH -t 1-00:00:00
-#SBATCH --account=csiml
-#SBATCH --nodes=2
-#SBATCH --ntasks-per-node=1
-#SBATCH --qos=csi
-#SBATCH --gres=gpu:4
-#SBATCH --nodelist=amphost[003-004]
-
-set -u
-set -o pipefail
-
-PROJECT_ROOT="/hpcgpfs01/scratch/nmaheshwa/OceanFM"
-cd "$PROJECT_ROOT" || exit 1
-
-source ~/.bashrc
-conda activate OFM
-
 # ============================================================
-# Scaling-study configuration
+# submit_scaling_study.sh
+#
+# End-to-end OceanFM driver for IC2/SDCC: for each model stage it
+#   1. generates a self-contained SLURM job script,
+#   2. submits it (multi-node torchrun + DeepSpeed training with the
+#      cosine LR schedule),
+#   3. runs held-out multi-step RMSE evaluation inside the same job,
+#   4. polls until the job exits, archives the log, syncs W&B, and
+#      appends a row to the run manifest.
+#
+# Run it from a login node (it only submits and polls):
+#   bash scripts/submit_scaling_study.sh
+#   nohup bash scripts/submit_scaling_study.sh > scaling_driver.out 2>&1 &
+#
+# Everything below is overridable from the environment, e.g.
+#   STAGES="XS S M" LR=3e-4 EPOCHS=40 MAX_STEPS=null \
+#       bash scripts/submit_scaling_study.sh
 # ============================================================
 
-# model_stage_list=("M")
-model_stage_list=("M")
+set -uo pipefail
 
-lr="5e-4"
-N=14
-epochs=20
+# ------------------------------------------------------------
+# Paths / environment
+# ------------------------------------------------------------
+PROJECT_ROOT="${PROJECT_ROOT:-/sdcc/u/gzhao/scratch/OFM/OceanFM}"
+CONDA_ENV="${CONDA_ENV:-/sdcc/u/gzhao/scratch/conda/OFM}"
+TRITON_CACHE="${TRITON_CACHE:-/sdcc/u/gzhao/scratch/.triton}"
 
-project_name="ofm_model_size_scaling"
-resume_checkpoint_path=null
+# Data root: zarr stores + masks + stats + train/test file lists.
+BASE="${BASE:-/hpcgpfs01/scratch/nmaheshwa/OASIS-zarr}"
+STATS_FILE="${STATS_FILE:-$BASE/oasis_averaged_summary_statistics.nc}"
+MASK_DIR="${MASK_DIR:-$BASE/masks}"
 
-mail_user="nmaheshwa@bnl.gov"
-poll_seconds=60
+TRAIN_SCRIPT="${TRAIN_SCRIPT:-scripts/ds_multi_file_train.py}"
+EVAL_SCRIPT="${EVAL_SCRIPT:-scripts/IC2/eval_multistep_rmse.py}"
 
-LOG_DIR="./logs/model_size_scaling"
+# ------------------------------------------------------------
+# SLURM resources
+# ------------------------------------------------------------
+PARTITION="${PARTITION:-csi}"
+ACCOUNT="${ACCOUNT:-csiml}"
+QOS="${QOS:-csi}"
+WALLTIME="${WALLTIME:-1-00:00:00}"
+NODES="${NODES:-2}"
+GPUS_PER_NODE="${GPUS_PER_NODE:-4}"
+NODELIST="${NODELIST:-}"          # e.g. "amphost[003-004]"; empty = let SLURM choose
+MAIL_USER="${MAIL_USER:-gzhao@bnl.gov}"
+
+# ------------------------------------------------------------
+# Experiment configuration
+# ------------------------------------------------------------
+STAGES="${STAGES:-S}"             # space-separated list, e.g. "XS S M"
+LR="${LR:-5e-4}"
+N="${N:-14}"                      # number of training files from train_file_list.txt
+EPOCHS="${EPOCHS:-20}"
+MAX_STEPS="${MAX_STEPS:-3000}"    # optimizer-step cap; `null` for pure epoch-based
+VAL_EVERY="${VAL_EVERY:-500}"
+LOG_EVERY="${LOG_EVERY:-10}"
+BATCH_SIZE="${BATCH_SIZE:-1}"
+TRAIN_FRAC="${TRAIN_FRAC:-0.8}"
+VAL_FRAC="${VAL_FRAC:-0.1}"
+RESUME_CHECKPOINT_PATH="${RESUME_CHECKPOINT_PATH:-null}"
+
+# Cosine LR schedule (see configs/deepspeed_config.yaml: training.lr_scheduler).
+# The cycle length defaults to MAX_STEPS, or epochs * steps_per_epoch when it is null.
+LR_SCHED_ENABLED="${LR_SCHED_ENABLED:-true}"
+LR_SCHED_TYPE="${LR_SCHED_TYPE:-cosine}"   # cosine | constant | none
+LR_WARMUP_FRAC="${LR_WARMUP_FRAC:-0.05}"
+LR_MIN_RATIO="${LR_MIN_RATIO:-0.01}"
+
+# Held-out multi-step evaluation (skip with RUN_EVAL=false)
+RUN_EVAL="${RUN_EVAL:-true}"
+ROLLOUT_MAX_STEPS="${ROLLOUT_MAX_STEPS:-12}"
+ROLLOUT_STRIDE="${ROLLOUT_STRIDE:-1}"
+ROLLOUT_MAX_SAMPLES="${ROLLOUT_MAX_SAMPLES:-8}"   # 0 = all starting points
+
+PROJECT_NAME="${PROJECT_NAME:-ofm_model_size_scaling}"
+POLL_SECONDS="${POLL_SECONDS:-60}"
+
+LOG_DIR="${LOG_DIR:-$PROJECT_ROOT/logs/model_size_scaling}"
+JOB_DIR="$LOG_DIR/jobs"
 MANIFEST="$LOG_DIR/scaling_runs.csv"
 
-mkdir -p "$LOG_DIR"
+cd "$PROJECT_ROOT" || {
+    echo "Cannot cd into PROJECT_ROOT=$PROJECT_ROOT"
+    exit 1
+}
+
+for required in "$TRAIN_SCRIPT" "$BASE/train_file_list.txt" "$BASE/test_file_list.txt" "$STATS_FILE"; do
+    if [[ ! -e "$required" ]]; then
+        echo "Missing required path: $required"
+        exit 1
+    fi
+done
+
+mkdir -p "$LOG_DIR" "$JOB_DIR"
 
 if [[ ! -f "$MANIFEST" ]]; then
-    echo "job_id,run_name,stage,lr,n_files,state,slurm_log,wandb_path" \
+    echo "job_id,run_name,stage,lr,n_files,epochs,max_steps,state,checkpoint_dir,slurm_log,wandb_path" \
         > "$MANIFEST"
 fi
 
+# ------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------
 find_wandb_path() {
     local slurm_log="$1"
 
@@ -53,45 +114,252 @@ find_wandb_path() {
         sed 's|/files/*$||'
 }
 
+slurm_state() {
+    sacct -n -X -j "$1" --format=State | head -1 | xargs
+}
+
 job_succeeded() {
     local job_id="$1"
     local slurm_log="$2"
     local state
 
-    state=$(
-        sacct -n -X -j "$job_id" \
-            --format=State \
-            | head -1 \
-            | xargs
-    )
+    state=$(slurm_state "$job_id")
 
-    [[ "$state" == COMPLETED* ]] &&
-        grep -q "Training completed" "$slurm_log"
+    [[ "$state" == COMPLETED* ]] && grep -q "Training completed" "$slurm_log"
 }
 
-for model_stage in "${model_stage_list[@]}"; do
+# ------------------------------------------------------------
+# The job script executed on the compute nodes.
+# Parameters arrive through the environment (sbatch --export).
+# ------------------------------------------------------------
+write_job_script() {
+    local job_script="$1"
+
+    cat > "$job_script" <<'JOB_EOF'
+#!/bin/bash
+# Generated by scripts/submit_scaling_study.sh — do not edit by hand.
+set -uo pipefail
+
+cd "$PROJECT_ROOT" || exit 1
+source ~/.bashrc
+conda activate "$CONDA_ENV" || exit 1
+
+export PYTORCH_CUDA_ALLOC_CONF="max_split_size_mb:128,expandable_segments:True"
+export TRITON_CACHE_DIR="$TRITON_CACHE"
+mkdir -p "$TRITON_CACHE_DIR"
+export WANDB_MODE=offline
+
+NUM_NODES=$SLURM_NNODES
+export MASTER_ADDR=$(scontrol show hostnames "$SLURM_NODELIST" | head -n 1)
+# Derive the port from the job id so concurrent runs never collide.
+export MASTER_PORT=$(( 29500 + SLURM_JOB_ID % 1000 ))
+
+echo "========================================================"
+echo "OceanFM end-to-end run"
+echo "========================================================"
+echo "Job ID        : $SLURM_JOB_ID"
+echo "Nodes         : $SLURM_NODELIST ($NUM_NODES x $GPUS_PER_NODE GPUs)"
+echo "Run name      : $RUN_NAME"
+echo "Stage / lr    : $MODEL_STAGE / $LR"
+echo "Epochs        : $EPOCHS (max_steps=$MAX_STEPS)"
+echo "LR schedule   : $LR_SCHED_TYPE (enabled=$LR_SCHED_ENABLED, warmup_frac=$LR_WARMUP_FRAC, min_lr_ratio=$LR_MIN_RATIO)"
+echo "Train script  : $TRAIN_SCRIPT"
+echo "Data root     : $BASE"
+echo "MASTER        : $MASTER_ADDR:$MASTER_PORT"
+echo "========================================================"
+
+TRAIN_FILES=$(head -n "$N" "$BASE/train_file_list.txt" |
+    sed "s|^|\"$BASE/|" | sed 's|$|"|' | paste -sd, -)
+TEST_FILES=$(sed "s|^|\"$BASE/|" "$BASE/test_file_list.txt" |
+    sed 's|$|"|' | paste -sd, -)
+
+# --------------------------------------------------------
+# 1) Training
+# --------------------------------------------------------
+srun --ntasks="$NUM_NODES" \
+     --ntasks-per-node=1 \
+     torchrun \
+        --nnodes="$NUM_NODES" \
+        --nproc_per_node="$GPUS_PER_NODE" \
+        --rdzv_backend=c10d \
+        --rdzv_endpoint="$MASTER_ADDR:$MASTER_PORT" \
+        "$TRAIN_SCRIPT" \
+            xarray.external_stats_path="$STATS_FILE" \
+            xarray.ocean_mask_2d_path="$MASK_DIR/2d_valid_ocean_mask_from_data.nc" \
+            xarray.ocean_mask_3d_path="$MASK_DIR/3d_valid_ocean_mask_from_data.nc" \
+            xarray.land_mask_2d_path="$MASK_DIR/2d_land_mask.nc" \
+            xarray.land_mask_3d_path="$MASK_DIR/3d_land_mask.nc" \
+            xarray.atmosphere_mask_2d_path="$MASK_DIR/2d_atmosphere_mask.nc" \
+            xarray.atmosphere_mask_3d_path="$MASK_DIR/3d_atmosphere_mask.nc" \
+            "xarray.data_paths=[$TRAIN_FILES]" \
+            "xarray.heldout_test_path=[$TEST_FILES]" \
+            xarray.train_frac="$TRAIN_FRAC" \
+            xarray.val_frac="$VAL_FRAC" \
+            xarray.normalise_inputs=true \
+            xarray.normalise_targets=true \
+            aurora_model.stage="$MODEL_STAGE" \
+            training.batch_size="$BATCH_SIZE" \
+            training.lr="$LR" \
+            training.epochs="$EPOCHS" \
+            training.max_steps="$MAX_STEPS" \
+            training.val_every="$VAL_EVERY" \
+            training.log_every="$LOG_EVERY" \
+            training.lr_scheduler.enabled="$LR_SCHED_ENABLED" \
+            training.lr_scheduler.type="$LR_SCHED_TYPE" \
+            training.lr_scheduler.warmup_frac="$LR_WARMUP_FRAC" \
+            training.lr_scheduler.min_lr_ratio="$LR_MIN_RATIO" \
+            training.resume_checkpoint_path="$RESUME_CHECKPOINT_PATH" \
+            wandb.run_name="$RUN_NAME" \
+            wandb.project="$PROJECT_NAME"
+
+train_exit_code=$?
+
+if [ $train_exit_code -ne 0 ]; then
+    echo "========================================================"
+    echo "Training failed with exit code: $train_exit_code"
+    echo "========================================================"
+    exit $train_exit_code
+fi
+
+echo "========================================================"
+echo "Training completed"
+echo "========================================================"
+
+# --------------------------------------------------------
+# 2) Held-out multi-step RMSE evaluation
+# --------------------------------------------------------
+if [ "$RUN_EVAL" != "true" ]; then
+    echo "RUN_EVAL=$RUN_EVAL — skipping evaluation."
+    exit 0
+fi
+
+CKPT_DIR="$PROJECT_ROOT/checkpoints/$RUN_NAME"
+
+if [ ! -d "$CKPT_DIR" ]; then
+    echo "No checkpoint directory at $CKPT_DIR — skipping evaluation."
+    exit 0
+fi
+
+# Prefer the best-validation checkpoint, else the newest global_step* tag.
+if [ -d "$CKPT_DIR/best_model" ]; then
+    CKPT_TAG="best_model"
+else
+    CKPT_TAG=$(ls -1d "$CKPT_DIR"/global_step* 2>/dev/null |
+        sed 's|.*/global_step||' | sort -n | tail -1)
+    [ -n "$CKPT_TAG" ] && CKPT_TAG="global_step${CKPT_TAG}"
+fi
+
+if [ -z "${CKPT_TAG:-}" ]; then
+    echo "No usable checkpoint tag under $CKPT_DIR — skipping evaluation."
+    exit 0
+fi
+
+OUTPUT_DIR="$CKPT_DIR/multistep_eval"
+
+echo "========================================================"
+echo "Evaluating checkpoint: $CKPT_DIR [tag=$CKPT_TAG]"
+echo "Rollout steps: $ROLLOUT_MAX_STEPS | stride: $ROLLOUT_STRIDE | samples: $ROLLOUT_MAX_SAMPLES"
+echo "========================================================"
+
+python "$EVAL_SCRIPT" \
+    xarray.external_stats_path="$STATS_FILE" \
+    xarray.ocean_mask_2d_path="$MASK_DIR/2d_valid_ocean_mask_from_data.nc" \
+    xarray.ocean_mask_3d_path="$MASK_DIR/3d_valid_ocean_mask_from_data.nc" \
+    xarray.land_mask_2d_path="$MASK_DIR/2d_land_mask.nc" \
+    xarray.land_mask_3d_path="$MASK_DIR/3d_land_mask.nc" \
+    xarray.atmosphere_mask_2d_path="$MASK_DIR/2d_atmosphere_mask.nc" \
+    xarray.atmosphere_mask_3d_path="$MASK_DIR/3d_atmosphere_mask.nc" \
+    "xarray.data_paths=[$TRAIN_FILES]" \
+    "xarray.heldout_test_path=[$TEST_FILES]" \
+    xarray.train_frac="$TRAIN_FRAC" \
+    xarray.val_frac="$VAL_FRAC" \
+    aurora_model.stage="$MODEL_STAGE" \
+    training.batch_size=1 \
+    training.use_bf16=true \
+    training.resume_checkpoint_path="$CKPT_DIR" \
+    training.checkpoint_tag="$CKPT_TAG" \
+    training.max_rollout_steps="$ROLLOUT_MAX_STEPS" \
+    training.rollout_stride="$ROLLOUT_STRIDE" \
+    training.max_rollout_samples="$ROLLOUT_MAX_SAMPLES" \
+    training.output_dir="$OUTPUT_DIR" \
+    training.deepspeed.enabled=false
+
+eval_exit_code=$?
+
+if [ $eval_exit_code -eq 0 ]; then
+    echo "========================================================"
+    echo "Evaluation complete — results in $OUTPUT_DIR"
+    echo "========================================================"
+else
+    echo "========================================================"
+    echo "Evaluation failed with exit code: $eval_exit_code"
+    echo "(training checkpoints are intact in $CKPT_DIR)"
+    echo "========================================================"
+fi
+
+exit $eval_exit_code
+JOB_EOF
+
+    chmod +x "$job_script"
+}
+
+# ------------------------------------------------------------
+# Main loop: one end-to-end job per model stage
+# ------------------------------------------------------------
+overall_status=0
+
+for MODEL_STAGE in $STAGES; do
+    timestamp=$(date +%Y%m%d_%H%M%S)
+    RUN_NAME="${RUN_NAME_PREFIX:-scaling}_${timestamp}_${MODEL_STAGE}_lr${LR}_N${N}"
+
     echo
     echo "=================================================="
-    echo "Submitting scaling run: stage=$model_stage"
+    echo "Submitting end-to-end run: stage=$MODEL_STAGE lr=$LR N=$N"
+    echo "Run name: $RUN_NAME"
     echo "=================================================="
 
-    timestamp=$(date +%Y%m%d_%H%M%S)
-    run_name="scaling_${timestamp}_${model_stage}_lr${lr}_N${N}"
+    job_script="$JOB_DIR/${RUN_NAME}.sbatch"
+    write_job_script "$job_script"
 
-    submission=$(
-        sbatch \
-            --mail-user="$mail_user" \
-            --mail-type=END,FAIL \
-            /hpcgpfs01/scratch/nmaheshwa/OceanFM/scripts/IC2/run_deepspeed_parallel_IC2.sh \
-            "$model_stage" \
-            "$lr" \
-            "$N" \
-            "$project_name" \
-            "$resume_checkpoint_path" \
-            "$epochs" \
-            "$run_name" \
+    job_env="ALL"
+    for kv in \
+        "PROJECT_ROOT=$PROJECT_ROOT" "CONDA_ENV=$CONDA_ENV" "TRITON_CACHE=$TRITON_CACHE" \
+        "BASE=$BASE" "STATS_FILE=$STATS_FILE" "MASK_DIR=$MASK_DIR" \
+        "TRAIN_SCRIPT=$TRAIN_SCRIPT" "EVAL_SCRIPT=$EVAL_SCRIPT" \
+        "RUN_NAME=$RUN_NAME" "PROJECT_NAME=$PROJECT_NAME" "MODEL_STAGE=$MODEL_STAGE" \
+        "LR=$LR" "N=$N" "EPOCHS=$EPOCHS" "MAX_STEPS=$MAX_STEPS" \
+        "VAL_EVERY=$VAL_EVERY" "LOG_EVERY=$LOG_EVERY" "BATCH_SIZE=$BATCH_SIZE" \
+        "TRAIN_FRAC=$TRAIN_FRAC" "VAL_FRAC=$VAL_FRAC" \
+        "RESUME_CHECKPOINT_PATH=$RESUME_CHECKPOINT_PATH" \
+        "LR_SCHED_ENABLED=$LR_SCHED_ENABLED" "LR_SCHED_TYPE=$LR_SCHED_TYPE" \
+        "LR_WARMUP_FRAC=$LR_WARMUP_FRAC" "LR_MIN_RATIO=$LR_MIN_RATIO" \
+        "RUN_EVAL=$RUN_EVAL" "ROLLOUT_MAX_STEPS=$ROLLOUT_MAX_STEPS" \
+        "ROLLOUT_STRIDE=$ROLLOUT_STRIDE" "ROLLOUT_MAX_SAMPLES=$ROLLOUT_MAX_SAMPLES" \
+        "GPUS_PER_NODE=$GPUS_PER_NODE"
+    do
+        job_env="$job_env,$kv"
+    done
+
+    sbatch_args=(
+        --job-name="ofm_${MODEL_STAGE}"
+        --partition="$PARTITION"
+        --account="$ACCOUNT"
+        --qos="$QOS"
+        --time="$WALLTIME"
+        --nodes="$NODES"
+        --ntasks-per-node=1
+        --gres="gpu:$GPUS_PER_NODE"
+        --output="$LOG_DIR/${RUN_NAME}_%j.out"
+        --mail-user="$MAIL_USER"
+        --mail-type=END,FAIL
+        --export="$job_env"
     )
 
+    if [[ -n "$NODELIST" ]]; then
+        sbatch_args+=(--nodelist="$NODELIST")
+    fi
+
+    submission=$(sbatch "${sbatch_args[@]}" "$job_script")
     job_id=$(echo "$submission" | awk '/Submitted batch job/{print $NF}')
 
     if [[ -z "$job_id" ]]; then
@@ -100,68 +368,59 @@ for model_stage in "${model_stage_list[@]}"; do
         exit 1
     fi
 
-    echo "Submitted job $job_id"
-    echo "Run name: $run_name"
+    echo "Submitted job $job_id (script: $job_script)"
 
     while squeue -h -j "$job_id" | grep -q .; do
-        state=$(
-            squeue -h -j "$job_id" -o "%T" |
-                head -1
-        )
-        elapsed=$(
-            squeue -h -j "$job_id" -o "%M" |
-                head -1
-        )
-
-        echo "$(date): job=$job_id stage=$model_stage state=$state elapsed=$elapsed"
-        sleep "$poll_seconds"
+        state=$(squeue -h -j "$job_id" -o "%T" | head -1)
+        elapsed=$(squeue -h -j "$job_id" -o "%M" | head -1)
+        echo "$(date): job=$job_id stage=$MODEL_STAGE state=$state elapsed=$elapsed"
+        sleep "$POLL_SECONDS"
     done
 
-    # Allow Slurm and W&B output to flush.
+    # Allow SLURM and W&B output to flush.
     sleep 10
 
-    slurm_log="$PROJECT_ROOT/slurm-${job_id}.out"
+    slurm_log="$LOG_DIR/${RUN_NAME}_${job_id}.out"
+    ckpt_dir="$PROJECT_ROOT/checkpoints/$RUN_NAME"
 
     if [[ ! -f "$slurm_log" ]]; then
-        echo "Missing Slurm log: $slurm_log"
-        echo "$job_id,$run_name,$model_stage,$lr,$N,MISSING_LOG,$slurm_log," \
+        echo "Missing SLURM log: $slurm_log"
+        echo "$job_id,$RUN_NAME,$MODEL_STAGE,$LR,$N,$EPOCHS,$MAX_STEPS,MISSING_LOG,$ckpt_dir,$slurm_log," \
             >> "$MANIFEST"
-        exit 1
+        overall_status=1
+        continue
     fi
-
-    cp "$slurm_log" "$LOG_DIR/${run_name}_${job_id}.log"
 
     wandb_path=$(find_wandb_path "$slurm_log")
 
     if [[ -n "$wandb_path" && -d "$wandb_path" ]]; then
         echo "Syncing W&B run: $wandb_path"
-        wandb sync "$wandb_path" || \
-            echo "Warning: W&B sync failed for $wandb_path"
+        wandb sync "$wandb_path" || echo "Warning: W&B sync failed for $wandb_path"
     else
         echo "Warning: W&B path was not found for job $job_id"
     fi
 
-    state=$(
-        sacct -n -X -j "$job_id" \
-            --format=State \
-            | head -1 \
-            | xargs
-    )
+    state=$(slurm_state "$job_id")
 
-    echo "$job_id,$run_name,$model_stage,$lr,$N,$state,$slurm_log,$wandb_path" \
+    echo "$job_id,$RUN_NAME,$MODEL_STAGE,$LR,$N,$EPOCHS,$MAX_STEPS,$state,$ckpt_dir,$slurm_log,$wandb_path" \
         >> "$MANIFEST"
 
     if job_succeeded "$job_id" "$slurm_log"; then
-        echo "Stage $model_stage completed successfully."
+        echo "Stage $MODEL_STAGE completed successfully (state=$state)."
+        if grep -q "Evaluation complete" "$slurm_log"; then
+            echo "Multi-step RMSE: $ckpt_dir/multistep_eval/"
+        fi
     else
-        echo "Stage $model_stage failed or did not complete."
+        echo "Stage $MODEL_STAGE failed or did not complete (state=$state)."
         echo "Inspect: $slurm_log"
-        exit 1
+        overall_status=1
     fi
 done
 
 echo
 echo "=================================================="
-echo "Scaling study completed"
+echo "Scaling study finished (status=$overall_status)"
 echo "Manifest: $MANIFEST"
 echo "=================================================="
+
+exit $overall_status

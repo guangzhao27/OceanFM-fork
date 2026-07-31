@@ -125,6 +125,7 @@ def main(cfg: DictConfig) -> None:
         resume_checkpoint_path=getattr(train_cfg, "resume_checkpoint_path", None),
         validate_only=bool(getattr(train_cfg, "validate_only", False)),
         exclude_vars=xcfg.get("exclude_vars_from_loss", None),
+        lr_scheduler_cfg=train_cfg.get('lr_scheduler', None),
     )
     print(f"Training done — best val loss: {best_val}")
     if ckpt_dir and is_rank_zero():

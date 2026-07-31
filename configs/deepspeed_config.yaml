@@ -165,6 +165,15 @@ training:
   val_every: 500  # Validate every N training steps (not epochs)
   log_every: 10  # Log training metrics every N training steps
   lr: 3e-4
+  # Learning-rate schedule, stepped once per optimizer step.
+  # total_steps defaults to training.max_steps, else epochs * steps_per_epoch.
+  lr_scheduler:
+    enabled: true
+    type: cosine        # cosine | constant | none
+    warmup_frac: 0.05   # used when warmup_steps is null
+    warmup_steps: null  # absolute warmup length; overrides warmup_frac
+    min_lr_ratio: 0.01  # floor of the cosine decay, as a fraction of training.lr
+    total_steps: null   # explicit cycle length; overrides the defaults above
   sampling_rate: 1.0
   clip_grad: 1.0
   batch_size: 16  # This is the total batch size across all GPUs

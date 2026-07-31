@@ -1,0 +1,2 @@
+experiment	run_id	params	raw_output_path	key_metric_name	key_metric_value	date
+lr_schedule_smoke	lrsmoke_20260731_160623_XXXS_lr5e-4_N2	stage=XXXS,lr=5e-4,N=2,max_steps=20,warmup_frac=0.25,min_lr_ratio=0.01,nodes=1,gpus=2	logs/model_size_scaling/lrsmoke_20260731_160623_XXXS_lr5e-4_N2_384449.out	train_loss_at_step14	0.4500	2026-07-31

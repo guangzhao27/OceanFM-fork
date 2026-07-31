@@ -1,6 +1,7 @@
 import torch
 from torch.utils.data import Dataset, DataLoader
 from .loss import next_step_loss, next_step_metrics
+from .lr_scheduler import build_lr_scheduler, current_lr, resolve_total_steps
 import time
 import os
 from datetime import datetime
@@ -604,6 +605,7 @@ def train_with_validation(
     resume_checkpoint_path: Optional[str] = None,
     validate_only: bool = False,
     exclude_vars: Optional[list] = None,
+    lr_scheduler_cfg: Optional[Dict] = None,
 ):
     """
     Training loop with periodic validation based on training steps.
@@ -625,7 +627,9 @@ def train_with_validation(
         ds_train_cfg: DeepSpeed configuration dictionary
         run_name: Run name for checkpoint directory
         resume_checkpoint_path: Path to checkpoint to resume from (optional)
-    
+        lr_scheduler_cfg: Optional LR-schedule config (see `src/train/lr_scheduler.py`).
+            Defaults to a flat LR when omitted or disabled.
+
     Returns:
         Tuple[model, best_val_loss, best_checkpoint_path, ds_engine]
     """
@@ -638,15 +642,55 @@ def train_with_validation(
             )
     
     opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.05)
+
+    # ------------------------------------------------------------------
+    # LR schedule (linear warmup -> cosine decay), stepped per optimizer step.
+    # ------------------------------------------------------------------
+    grad_accum = 1
+    if ds_train_cfg is not None and ds_train_cfg.get('enabled', False):
+        grad_accum = int(
+            OmegaConf.to_container(ds_train_cfg.config, resolve=True).get(
+                "gradient_accumulation_steps", 1
+            )
+            or 1
+        )
+
+    steps_per_epoch = None
+    try:
+        steps_per_epoch = max(1, len(train_loader) // max(1, grad_accum))
+    except TypeError:
+        # Iterable-style loaders have no length; total_steps/max_steps must be set.
+        steps_per_epoch = None
+
+    lr_sched = None
+    if lr_scheduler_cfg is not None and lr_scheduler_cfg.get("enabled", False):
+        total_sched_steps = resolve_total_steps(
+            lr_scheduler_cfg,
+            epochs=epochs,
+            max_steps=max_steps,
+            steps_per_epoch=steps_per_epoch,
+        )
+        lr_sched = build_lr_scheduler(opt, lr_scheduler_cfg, total_sched_steps)
+        if lr_sched is not None and _is_rank_zero():
+            meta = getattr(lr_sched, "oceanfm_meta", {})
+            print(
+                f"LR schedule: {meta.get('type')} | base_lr={lr} | "
+                f"total_steps={meta.get('total_steps')} | "
+                f"warmup_steps={meta.get('warmup_steps')} | "
+                f"min_lr={lr * meta.get('min_lr_ratio', 0.0):.3g}",
+                flush=True,
+            )
+
     ds_engine = None
     if ds_train_cfg is not None and ds_train_cfg.get('enabled', False):
         # Convert OmegaConf DictConfig to plain dict for DeepSpeed
         ds_config = OmegaConf.to_container(ds_train_cfg.config, resolve=True)
         print(f"[Rank {dist.get_rank()}] Before deepspeed.initialize()", flush=True)
-        ds_engine, opt, _, _ = deepspeed.initialize(
+        ds_engine, opt, _, lr_sched = deepspeed.initialize(
             model=model,
             optimizer=opt,
             model_parameters=model.parameters(),
+            lr_scheduler=lr_sched,
             config=ds_config,
         )
         print(f"[Rank {dist.get_rank()}] After deepspeed.initialize()", flush=True)
@@ -834,7 +878,12 @@ def train_with_validation(
 
             if not did_optimizer_step:
                 continue
-            
+
+            # DeepSpeed steps the scheduler inside ds_engine.step(); do it by hand
+            # only on the plain-PyTorch path.
+            if ds_engine is None and lr_sched is not None:
+                lr_sched.step()
+
             step_loss = loss.item()
             log_loss += step_loss
             log_steps += 1
@@ -851,8 +900,11 @@ def train_with_validation(
                 # avg_flops = log_flops / log_steps
                 # flops_per_sec = log_flops / log_time
                 avg_time = log_time / log_steps
+                step_lr = current_lr(ds_engine if ds_engine is not None else opt)
+                lr_str = f" | lr {step_lr:.3g}" if step_lr is not None else ""
                 print(
-                    f"step {global_step} | step loss {step_loss:.4f} | avg loss {avg_loss:.4f} | avg time {avg_time:.2f}s"
+                    f"step {global_step} | step loss {step_loss:.4f} | avg loss {avg_loss:.4f}"
+                    f"{lr_str} | avg time {avg_time:.2f}s"
                 )
                 log_loss = 0.0
                 log_steps = 0
@@ -865,6 +917,8 @@ def train_with_validation(
                         "train/avg_loss": avg_loss,
                         "train/avg_time": avg_time,
                     }
+                    if step_lr is not None:
+                        log_dict["train/lr"] = step_lr
                     # Add CUDA mem stats if available
                     if torch.cuda.is_available():
                         log_dict["train/mem_alloc_gb"] = float(torch.cuda.memory_allocated() / 1e9)
