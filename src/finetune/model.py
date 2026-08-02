@@ -17,6 +17,11 @@ class RegionalPrediction:
     target_variable: str
 
 
+@dataclass
+class MultiRegionalPrediction:
+    predictions: dict[str, torch.Tensor]
+
+
 class RegionalCrossAttentionHead(nn.Module):
     def __init__(self, embed_dim: int, num_leads: int, target_height: int, target_width: int, dropout: float = 0.0):
         super().__init__()
@@ -73,6 +78,41 @@ class RegionalFineTuningModel(nn.Module):
             task_name=self.task_name,
             target_variable=self.target_variable,
         )
+
+
+class MultiRegionalFineTuningModel(nn.Module):
+    """A three-head downstream model with independently parameterised attention heads."""
+
+    REQUIRED_HEAD_NAMES = (
+        "nino34_sst",
+        "north_america_psl",
+        "north_america_pr",
+    )
+
+    def __init__(self, backbone: nn.Module, heads: dict[str, RegionalCrossAttentionHead]):
+        super().__init__()
+        missing = [name for name in self.REQUIRED_HEAD_NAMES if name not in heads]
+        extras = [name for name in heads if name not in self.REQUIRED_HEAD_NAMES]
+        if missing:
+            raise ValueError(f"Missing required downstream head(s): {missing}")
+        if extras:
+            raise ValueError(f"Unsupported downstream head name(s): {extras}")
+
+        self.backbone = backbone
+        self.heads = nn.ModuleDict({name: heads[name] for name in self.REQUIRED_HEAD_NAMES})
+
+    def freeze_backbone(self) -> None:
+        for parameter in self.backbone.parameters():
+            parameter.requires_grad = False
+
+    def unfreeze_backbone(self) -> None:
+        for parameter in self.backbone.parameters():
+            parameter.requires_grad = True
+
+    def forward(self, batch) -> MultiRegionalPrediction:
+        tokens = self.backbone.encode_tokens(batch["inputs"])
+        outputs = {name: head(tokens) for name, head in self.heads.items()}
+        return MultiRegionalPrediction(predictions=outputs)
 
 
 class OASISBackboneAdapter(nn.Module):
@@ -162,9 +202,7 @@ def build_regional_finetuning_model(
     num_leads: int,
     dropout: float,
 ) -> RegionalFineTuningModel:
-    embed_dim = int(getattr(oasis_model.decoder, "embed_dim", 0) or getattr(oasis_model.encoder, "embed_dim", 0))
-    if embed_dim <= 0:
-        raise ValueError("Could not infer embedding dimension from OASIS model.")
+    embed_dim = infer_oasis_embed_dim(oasis_model)
     head = RegionalCrossAttentionHead(
         embed_dim=embed_dim,
         num_leads=num_leads,
@@ -178,3 +216,40 @@ def build_regional_finetuning_model(
         task_name=task_name,
         target_variable=target_variable,
     )
+
+
+def infer_oasis_embed_dim(oasis_model: nn.Module) -> int:
+    embed_dim = int(getattr(oasis_model.decoder, "embed_dim", 0) or getattr(oasis_model.encoder, "embed_dim", 0))
+    if embed_dim <= 0:
+        raise ValueError("Could not infer embedding dimension from OASIS model.")
+    return embed_dim
+
+
+def build_three_head_regional_finetuning_model(
+    oasis_model: nn.Module,
+    *,
+    target_shapes: dict[str, tuple[int, int]],
+    num_leads: int,
+    dropout: float,
+) -> MultiRegionalFineTuningModel:
+    required = set(MultiRegionalFineTuningModel.REQUIRED_HEAD_NAMES)
+    provided = set(target_shapes.keys())
+    missing = sorted(required - provided)
+    extras = sorted(provided - required)
+    if missing:
+        raise ValueError(f"Missing target shape(s) for required downstream head(s): {missing}")
+    if extras:
+        raise ValueError(f"Unsupported target shape key(s): {extras}")
+
+    embed_dim = infer_oasis_embed_dim(oasis_model)
+    heads = {
+        name: RegionalCrossAttentionHead(
+            embed_dim=embed_dim,
+            num_leads=num_leads,
+            target_height=int(target_shapes[name][0]),
+            target_width=int(target_shapes[name][1]),
+            dropout=dropout,
+        )
+        for name in MultiRegionalFineTuningModel.REQUIRED_HEAD_NAMES
+    }
+    return MultiRegionalFineTuningModel(backbone=OASISBackboneAdapter(oasis_model), heads=heads)

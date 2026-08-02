@@ -44,7 +44,7 @@ def main(cfg: DictConfig) -> None:
     if not bool(cfg.finetuning.enabled):
         raise ValueError("This entrypoint only supports finetuning.enabled=true. Use scripts/ds_oasis_train.py for the full-field training path.")
     if not cfg.finetuning.task:
-        raise ValueError("finetuning.task must be set to one of: nino34_sst, north_america_psl, north_america_precipitation")
+        raise ValueError("finetuning.task must be set to one of: nino34_sst, north_america_psl, north_america_pr (or legacy north_america_precipitation)")
 
     task_dir = Path(cfg.finetuning.task_config_dir)
     task_cfg = load_finetuning_task_config(str(cfg.finetuning.task), task_dir)
