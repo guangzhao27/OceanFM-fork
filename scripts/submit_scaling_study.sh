@@ -24,9 +24,10 @@ set -uo pipefail
 # ------------------------------------------------------------
 # Paths / environment
 # ------------------------------------------------------------
-PROJECT_ROOT="${PROJECT_ROOT:-/sdcc/u/gzhao/scratch/OFM/OceanFM}"
-CONDA_ENV="${CONDA_ENV:-/sdcc/u/gzhao/scratch/conda/OFM}"
-TRITON_CACHE="${TRITON_CACHE:-/sdcc/u/gzhao/scratch/.triton}"
+PROJECT_ROOT="${PROJECT_ROOT:-/hpcgpfs01/scratch/nmaheshwa/OceanFM}"
+CONDA_ENV="${CONDA_ENV:-OFM}"
+CONDA_ENV_PATH="${CONDA_ENV_PATH:-}"
+TRITON_CACHE="${TRITON_CACHE:-/hpcgpfs01/scratch/nmaheshwa/triton_cache}"
 
 # Data root: zarr stores + masks + stats + train/test file lists.
 BASE="${BASE:-/hpcgpfs01/scratch/nmaheshwa/OASIS-zarr}"
@@ -142,7 +143,29 @@ set -uo pipefail
 
 cd "$PROJECT_ROOT" || exit 1
 source ~/.bashrc
-conda activate "$CONDA_ENV" || exit 1
+if ! command -v conda >/dev/null 2>&1; then
+    echo "conda is not available on the compute node"
+    exit 1
+fi
+
+eval "$(conda shell.bash hook 2>/dev/null)" || true
+
+if [[ -n "${CONDA_ENV_PATH:-}" ]]; then
+    conda activate "$CONDA_ENV_PATH" || {
+        echo "Failed to activate conda environment from CONDA_ENV_PATH=$CONDA_ENV_PATH"
+        conda env list 2>/dev/null || true
+        exit 1
+    }
+elif [[ -n "${CONDA_ENV:-}" ]]; then
+    conda activate "$CONDA_ENV" || {
+        echo "Failed to activate conda environment '$CONDA_ENV'"
+        conda env list 2>/dev/null || true
+        exit 1
+    }
+else
+    echo "No conda environment configured"
+    exit 1
+fi
 
 export PYTORCH_CUDA_ALLOC_CONF="max_split_size_mb:128,expandable_segments:True"
 export TRITON_CACHE_DIR="$TRITON_CACHE"
@@ -323,8 +346,8 @@ for MODEL_STAGE in $STAGES; do
 
     job_env="ALL"
     for kv in \
-        "PROJECT_ROOT=$PROJECT_ROOT" "CONDA_ENV=$CONDA_ENV" "TRITON_CACHE=$TRITON_CACHE" \
-        "BASE=$BASE" "STATS_FILE=$STATS_FILE" "MASK_DIR=$MASK_DIR" \
+        "PROJECT_ROOT=$PROJECT_ROOT" "CONDA_ENV=$CONDA_ENV" "CONDA_ENV_PATH=$CONDA_ENV_PATH" \
+        "TRITON_CACHE=$TRITON_CACHE" "BASE=$BASE" "STATS_FILE=$STATS_FILE" "MASK_DIR=$MASK_DIR" \
         "TRAIN_SCRIPT=$TRAIN_SCRIPT" "EVAL_SCRIPT=$EVAL_SCRIPT" \
         "RUN_NAME=$RUN_NAME" "PROJECT_NAME=$PROJECT_NAME" "MODEL_STAGE=$MODEL_STAGE" \
         "LR=$LR" "N=$N" "EPOCHS=$EPOCHS" "MAX_STEPS=$MAX_STEPS" \
@@ -394,8 +417,12 @@ for MODEL_STAGE in $STAGES; do
     wandb_path=$(find_wandb_path "$slurm_log")
 
     if [[ -n "$wandb_path" && -d "$wandb_path" ]]; then
-        echo "Syncing W&B run: $wandb_path"
-        wandb sync "$wandb_path" || echo "Warning: W&B sync failed for $wandb_path"
+        if command -v wandb >/dev/null 2>&1; then
+            echo "Syncing W&B run: $wandb_path"
+            wandb sync "$wandb_path" || echo "Warning: W&B sync failed for $wandb_path"
+        else
+            echo "W&B CLI not available on this host; skipping sync for $wandb_path"
+        fi
     else
         echo "Warning: W&B path was not found for job $job_id"
     fi
