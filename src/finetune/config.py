@@ -7,6 +7,11 @@ from typing import Any
 from omegaconf import DictConfig, OmegaConf
 
 
+_TASK_NAME_ALIASES = {
+    "north_america_precipitation": "north_america_pr",
+}
+
+
 @dataclass(frozen=True)
 class RegionSpec:
     latitude_min: float
@@ -69,7 +74,8 @@ def _validate_task_config(task: FineTuningTaskConfig) -> None:
 
 
 def load_finetuning_task_config(task_name: str, task_config_dir: str | Path) -> FineTuningTaskConfig:
-    config_path = Path(task_config_dir) / f"{task_name}.yaml"
+    canonical_name = _TASK_NAME_ALIASES.get(str(task_name), str(task_name))
+    config_path = Path(task_config_dir) / f"{canonical_name}.yaml"
     if not config_path.exists():
         raise FileNotFoundError(f"Fine-tuning task config not found: {config_path}")
 

@@ -114,6 +114,13 @@ def test_task_configs_are_single_variable():
         assert task_cfg.output_channels == 1
 
 
+def test_legacy_precipitation_task_name_resolves_to_canonical_config():
+    canonical = load_finetuning_task_config("north_america_pr", TASK_DIR)
+    legacy = load_finetuning_task_config("north_america_precipitation", TASK_DIR)
+    assert legacy.name == canonical.name
+    assert legacy.target_variables == canonical.target_variables
+
+
 def test_nino34_shape_and_ocean_mask(synthetic_task_data):
     dataset, task_cfg = _load_dataset(synthetic_task_data, "nino34_sst")
     sample = dataset[0]
