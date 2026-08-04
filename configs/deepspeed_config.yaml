@@ -161,7 +161,7 @@ model_stages:
 training:
   validate_only: false
   epochs: 20
-  max_steps: 3000 
+  max_steps: 3000  #this is also overriden by the submit scaling study and set to null 
   val_every: 500  # Validate every N training steps (not epochs)
   log_every: 10  # Log training metrics every N training steps
   lr: 3e-4
@@ -176,7 +176,7 @@ training:
     total_steps: null   # explicit cycle length; overrides the defaults above
   sampling_rate: 1.0
   clip_grad: 1.0
-  batch_size: 16  # This is the total batch size across all GPUs
+  batch_size: 16  # This is the total batch size across all GPUs and is overriden by the Scaling Study Batch Size setting
   num_workers: 0
   use_bf16: true
   use_small_model: false  # Use full Aurora model

@@ -35,8 +35,7 @@ from omegaconf import OmegaConf, DictConfig
 import hydra
 import pandas as pd
 
-from aurora import Batch, Metadata
-
+from src.models.oasis import Batch, Metadata
 from src.models.aurora_wrappers import build_aurora_model
 from src.data.loaders import collate_xarray_aurora
 from src.data.dataset import MultiXarrayNextStep

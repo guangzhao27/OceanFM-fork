@@ -372,7 +372,7 @@ for MODEL_STAGE in $STAGES; do
         --nodes="$NODES"
         --ntasks-per-node=1
         --gres="gpu:$GPUS_PER_NODE"
-        --output="$LOG_DIR/${RUN_NAME}_%j.out"
+        --output="$PROJECT_ROOT/slurm-%j.out"
         --mail-user="$MAIL_USER"
         --mail-type=END,FAIL
         --export="$job_env"
@@ -403,7 +403,7 @@ for MODEL_STAGE in $STAGES; do
     # Allow SLURM and W&B output to flush.
     sleep 10
 
-    slurm_log="$LOG_DIR/${RUN_NAME}_${job_id}.out"
+    slurm_log="$PROJECT_ROOT/slurm-${job_id}.out"
     ckpt_dir="$PROJECT_ROOT/checkpoints/$RUN_NAME"
 
     if [[ ! -f "$slurm_log" ]]; then

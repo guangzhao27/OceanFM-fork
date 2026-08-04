@@ -1,4 +1,5 @@
 from typing import Dict, Tuple, List, Optional
+import math
 from src.models.oasis import Batch, Metadata
 import glob as _glob
 import os as _os
@@ -17,6 +18,54 @@ from src.data.vertical_packing import (
 )
 
 _collate_debug_printed = False
+
+
+class ResumableDistributedSampler(DistributedSampler):
+    """Distributed sampler with a per-epoch batch start offset.
+
+    This allows resumed runs to jump directly to the first unseen batch
+    without materializing earlier batches in the DataLoader loop.
+    """
+
+    def __init__(self, *args, batch_size: int, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._batch_size = max(1, int(batch_size))
+        self._start_batch_idx = 0
+
+    def set_start_batch_idx(self, start_batch_idx: int) -> None:
+        self._start_batch_idx = max(0, int(start_batch_idx))
+
+    def __iter__(self):
+        if self.shuffle:
+            g = torch.Generator()
+            g.manual_seed(self.seed + self.epoch)
+            indices = torch.randperm(len(self.dataset), generator=g).tolist()
+        else:
+            indices = list(range(len(self.dataset)))
+
+        if not self.drop_last:
+            padding_size = self.total_size - len(indices)
+            if padding_size <= len(indices):
+                indices += indices[:padding_size]
+            else:
+                repeats = int(math.ceil(padding_size / max(1, len(indices))))
+                indices += (indices * repeats)[:padding_size]
+        else:
+            indices = indices[:self.total_size]
+
+        indices = indices[self.rank:self.total_size:self.num_replicas]
+
+        start_item_idx = self._start_batch_idx * self._batch_size
+        if start_item_idx >= len(indices):
+            return iter([])
+        if start_item_idx > 0:
+            indices = indices[start_item_idx:]
+
+        return iter(indices)
+
+    def __len__(self):
+        start_item_idx = self._start_batch_idx * self._batch_size
+        return max(0, int(self.num_samples) - int(start_item_idx))
 
 def collate_xarray_aurora(batch: List[Tuple[dict, dict]]) -> Tuple[Batch, Batch]:
     def stack_side(side_dicts: List[dict]) -> Batch:
@@ -211,11 +260,12 @@ def build_train_val_test_from_filepaths(
 
 def parallel_loader(dataset, batch_size: int, num_workers: int, shuffle: bool) -> DataLoader:
     if dist.is_available() and dist.is_initialized():
-        sampler = DistributedSampler(
+        sampler = ResumableDistributedSampler(
             dataset,
             num_replicas=dist.get_world_size(),
             rank=dist.get_rank(),
             shuffle=shuffle,
+            batch_size=batch_size,
         )
     else:
         sampler = None  # DataLoader will handle shuffling normally

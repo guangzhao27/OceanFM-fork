@@ -709,6 +709,7 @@ def train_with_validation(
     global_step = 0
     start_epoch = 0
     next_epoch_to_run = 0
+    resume_batch_start_idx: Optional[int] = None
 
     # Prepare checkpoint directory
     ckpt_dir = Path(__file__).resolve().parents[2] / f'checkpoints/{run_name}'
@@ -799,12 +800,24 @@ def train_with_validation(
         next_epoch_to_run = max(0, min(int(next_epoch_to_run), int(epochs)))
         remaining_epochs = max(0, int(epochs) - int(next_epoch_to_run))
 
+        # If the checkpoint was captured mid-epoch, continue from the next batch index
+        # instead of replaying the epoch from the beginning.
+        if (
+            checkpoint_batch_idx is not None
+            and not checkpoint_at_epoch_end
+            and int(next_epoch_to_run) == int(checkpoint_epoch)
+        ):
+            resume_batch_start_idx = int(checkpoint_batch_idx) + 1
+        else:
+            resume_batch_start_idx = None
+
         if _is_rank_zero():
             print(
                 f"Resumed from epoch={checkpoint_epoch}, "
                 f"next_epoch_to_run={next_epoch_to_run}, "
                 f"checkpoint_at_epoch_end={checkpoint_at_epoch_end}, "
                 f"checkpoint_batch_idx={checkpoint_batch_idx}, "
+                f"resume_batch_start_idx={resume_batch_start_idx}, "
                 f"remaining_epochs={remaining_epochs}, "
                 f"global_step={global_step}, best_val_loss={best_val_loss}"
             )
@@ -831,8 +844,17 @@ def train_with_validation(
     for step in range(next_epoch_to_run, epochs):
         stop_training = False
         print(step)
-        if hasattr(train_loader, 'sampler') and hasattr(train_loader.sampler, 'set_epoch'):
-            train_loader.sampler.set_epoch(step)
+        sampler = getattr(train_loader, 'sampler', None)
+        if sampler is not None and hasattr(sampler, 'set_epoch'):
+            sampler.set_epoch(step)
+
+        resume_batch_offset = (
+            int(resume_batch_start_idx)
+            if (resume_batch_start_idx is not None and step == next_epoch_to_run)
+            else 0
+        )
+        if sampler is not None and hasattr(sampler, 'set_start_batch_idx'):
+            sampler.set_start_batch_idx(resume_batch_offset)
         
         if ds_engine is not None:
             ds_engine.train()
@@ -844,8 +866,14 @@ def train_with_validation(
         log_steps = 0
         # log_flops = 0.0
         log_time = 0.0
+
+        if _is_rank_zero() and resume_batch_offset > 0:
+            print(
+                f"Resuming epoch {step}: sampler starts directly at batch {resume_batch_offset}."
+            )
         
         for batch_idx, (batch_in, batch_tgt) in enumerate(train_loader):
+            effective_batch_idx = batch_idx + resume_batch_offset
             
             if torch.cuda.is_available() and global_step % log_every == 0:
                 torch.cuda.reset_peak_memory_stats()
@@ -948,7 +976,7 @@ def train_with_validation(
                             'global_step': global_step,
                             'epoch': step,
                             'next_epoch_to_run': resume_cursor_epoch,
-                            'batch_idx': batch_idx,
+                            'batch_idx': effective_batch_idx,
                             'checkpoint_at_epoch_end': checkpoint_at_epoch_end,
                             'best_val_loss': best_val_loss,
                         }
@@ -966,7 +994,7 @@ def train_with_validation(
                                 'global_step': global_step,
                                 'epoch': step,
                                 'next_epoch_to_run': resume_cursor_epoch,
-                                'batch_idx': batch_idx,
+                                'batch_idx': effective_batch_idx,
                                 'checkpoint_at_epoch_end': checkpoint_at_epoch_end,
                                 'best_val_loss': best_val_loss,
                             }
@@ -992,7 +1020,7 @@ def train_with_validation(
                             'global_step': global_step,
                             'epoch': step,
                             'next_epoch_to_run': step,
-                            'batch_idx': batch_idx,
+                            'batch_idx': effective_batch_idx,
                             'checkpoint_at_epoch_end': False,
                             'best_val_loss': best_val_loss,
                         }
