@@ -169,6 +169,7 @@ training:
   use_bf16: true
   use_small_model: false
   activation_checkpointing: true
+  skip_test: false            # LR-tuning trials set true to skip the final test eval
   # Optional Phase-B memory lever if OASIS OOMs at patch 40 / 26 depth: set true
   # to offload optimizer states to CPU (needs DeepSpeedCPUAdam — see wrapper).
   optimizer_cpu_offload: false

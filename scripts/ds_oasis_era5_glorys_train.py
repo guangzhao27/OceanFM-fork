@@ -235,25 +235,32 @@ def main(cfg: DictConfig) -> None:
         dist.barrier()
 
     # ------------------------------------------------------------------
-    # Final test evaluation on the best checkpoint (runs once, at true end)
+    # Final test evaluation on the best checkpoint (runs once, at true end).
+    # Skipped for LR-tuning trials (skip_test=true): iterating the full test set
+    # would add ~30 min/trial and the in-loop val curve is the tuning signal.
     # ------------------------------------------------------------------
-    if is_rank_zero():
-        print("Loading best checkpoint for test evaluation …")
-    ds_engine.load_checkpoint(ckpt_dir, tag="best_model")
-    if dist.is_initialized():
-        dist.barrier()
+    test_metrics = None
+    if bool(getattr(train_cfg, "skip_test", False)):
+        if is_rank_zero():
+            print("[test] skip_test=true — skipping final test evaluation.")
+    else:
+        if is_rank_zero():
+            print("Loading best checkpoint for test evaluation …")
+        ds_engine.load_checkpoint(ckpt_dir, tag="best_model")
+        if dist.is_initialized():
+            dist.barrier()
 
-    test_metrics = validate(
-        loader=test_loader,
-        model=model,
-        device="cuda",
-        wandb_run=wandb_run,
-        use_bf16=True,
-        final_test=True,
-        save_predictions=bool(getattr(train_cfg, "validate_only", False)),
-        ds_engine=ds_engine,
-    )
-    print(f"Test metrics: {test_metrics}")
+        test_metrics = validate(
+            loader=test_loader,
+            model=model,
+            device="cuda",
+            wandb_run=wandb_run,
+            use_bf16=True,
+            final_test=True,
+            save_predictions=bool(getattr(train_cfg, "validate_only", False)),
+            ds_engine=ds_engine,
+        )
+        print(f"Test metrics: {test_metrics}")
 
     if wandb_enabled and is_rank_zero():
         wandb.finish()
