@@ -150,11 +150,13 @@ model_stages:
 
 training:
   validate_only: false
-  # `epochs` is the ACTUAL run length (stop method a). Cosine is calibrated over
-  # `cosine_horizon_epochs` (longer), so 2/6 traverses only the front 1/3 of the
-  # curve; resume + relay continue the same curve toward the full horizon.
-  epochs: 2
-  cosine_horizon_epochs: 6      # cosine total_num_steps = steps_per_epoch * this
+  # `epochs` is the ACTUAL run length. Since an epoch is cheap (~53 GPU-h / ~13 h
+  # wall on 4 GPU, per the B2 probe) and the budget has ~100x headroom, we run
+  # the FULL cosine horizon rather than a 1/3 preview. N=20 (~1060 GPU-h ~10% of
+  # budget, ~11 days wall via the auto-relay). The relay MUST allow enough hops
+  # (~13 at ~1.5 epoch/24h-job) — set MAX_RESUBMITS>=20 on the production wrapper.
+  epochs: 20
+  cosine_horizon_epochs: 20     # cosine total_num_steps = steps_per_epoch * this
   warmup_frac: 0.04             # warmup steps = warmup_frac * total_num_steps (3-5%)
   warmup_min_ratio: 0.0         # start LR = warmup_min_ratio * peak
   cos_min_ratio: 0.1            # floor LR = 10% of peak (resume-friendly, not 0)
