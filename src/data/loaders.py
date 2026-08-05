@@ -650,9 +650,13 @@ def build_era5_glorys_dataloaders(
     if use_deepspeed:
         if dist.is_available() and dist.is_initialized():
             batch_size = max(1, batch_size // dist.get_world_size())
-        train_loader = parallel_loader(train_ds, batch_size,     num_workers, shuffle=True)
-        val_loader   = parallel_loader(val_ds,   batch_size * 4, num_workers, shuffle=False)
-        test_loader  = parallel_loader(test_ds,  batch_size * 4, num_workers, shuffle=False)
+        # Native-res ERA5+GLORYS: keep val/test at the SAME per-rank batch as
+        # train (1). The historical `*4` was a low-res CMIP throughput hack; at
+        # 2041x4320 x 26-depth a 4-sample batch OOMs a 40 GB GPU just moving the
+        # target to device (validate() is no_grad, so batch 1 fits comfortably).
+        train_loader = parallel_loader(train_ds, batch_size, num_workers, shuffle=True)
+        val_loader   = parallel_loader(val_ds,   batch_size, num_workers, shuffle=False)
+        test_loader  = parallel_loader(test_ds,  batch_size, num_workers, shuffle=False)
     else:
         raise NotImplementedError(
             "Non-DeepSpeed ERA5+GLORYS training is not implemented. "

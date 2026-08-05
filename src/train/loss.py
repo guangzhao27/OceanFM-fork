@@ -39,18 +39,31 @@ def mse_ignore_nan(pred: torch.Tensor, tgt: torch.Tensor, dim=None):
     # denom = mask.sum(dim=dim).clamp_min(1)
     return diff2.sum(dim=dim) / denom
 
+def _crop_to_pred(t: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+    """Align the target's trailing spatial dims to the prediction.
+
+    The model's Batch.crop drops the last latitude row when H % patch == 1
+    (e.g. 2041 -> 2040 at patch 40), so the prediction is one lat row shorter
+    than the raw target. Crop the target the same way (keep the first H rows =
+    drop the southernmost row the model cannot produce) so masks/tensors align.
+    """
+    if t.shape[-2:] == p.shape[-2:]:
+        return t
+    return t[..., : p.shape[-2], : p.shape[-1]]
+
+
 def next_step_loss(pred: Batch, tgt: Batch, exclude_vars=None) -> torch.Tensor:
     """
     pred/tgt follow Aurora's output format:
       - surf: (B, 1, H, W)
       - atmos: (B, 1, C, H, W)
-    
+
     Args:
         exclude_vars: list of variable names to exclude from loss calculation
     """
     if exclude_vars is None:
         exclude_vars = []
-    
+
     # Start at zero. (Works for 2D-only / 3D-only batches where one of the dicts is empty.)
     loss = 0.0
 
@@ -58,16 +71,16 @@ def next_step_loss(pred: Batch, tgt: Batch, exclude_vars=None) -> torch.Tensor:
     for name, p in pred.surf_vars.items():
         if name in exclude_vars:
             continue
-        t = tgt.surf_vars[name]
+        t = _crop_to_pred(tgt.surf_vars[name], p)
         # average over spatial dims (H,W)
-        l = mse_ignore_nan(p, t, dim=(-2, -1)).mean()  
+        l = mse_ignore_nan(p, t, dim=(-2, -1)).mean()
         loss = loss + l
 
     # Atmospheric variables (avg over levels AND space)
     for name, p in pred.atmos_vars.items():
         if name in exclude_vars:
             continue
-        t = tgt.atmos_vars[name]
+        t = _crop_to_pred(tgt.atmos_vars[name], p)
         l = mse_ignore_nan(p, t, dim=(-3, -2, -1)).mean()
         loss = loss + l
 
@@ -113,7 +126,7 @@ def next_step_metrics(pred: Batch, tgt: Batch, exclude_vars=None) -> dict:
     for name, p in pred.surf_vars.items():
         if name in exclude_vars:
             continue
-        t = tgt.surf_vars[name]
+        t = _crop_to_pred(tgt.surf_vars[name], p)
         # MAE calculation remains the same
         mae = mae_ignore_nan(p, t, dim=(-2, -1)).mean()
         # Relative RMSE: first calculate relative MSE, then take sqrt
@@ -125,7 +138,7 @@ def next_step_metrics(pred: Batch, tgt: Batch, exclude_vars=None) -> dict:
     for name, p in pred.atmos_vars.items():
         if name in exclude_vars:
             continue
-        t = tgt.atmos_vars[name]
+        t = _crop_to_pred(tgt.atmos_vars[name], p)
         # MAE calculation remains the same
         mae = mae_ignore_nan(p, t, dim=(-3, -2, -1)).mean()
         # Relative RMSE: first calculate relative MSE, then take sqrt

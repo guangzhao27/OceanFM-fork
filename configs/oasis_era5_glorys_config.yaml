@@ -27,9 +27,9 @@ xarray:
   exclude_vars_from_loss: ['d2m', 'ro', 'ssrd', 'strd', 't2m', 'tp', 'u10', 'v10']
 
   # --- Paths (override via CLI or SLURM wrapper) ---
-  # Unified 30-year store on pscratch (1993-2022). NB: the CFS dir only holds
-  # 1993-1999 — do not point zarr_dir there for the full splits.
-  zarr_dir: "/pscratch/sd/g/gzhao27/OFM/ERA5_GLORY"
+  # Full 30-year store lives on CFS (the pscratch mirror was purged down to
+  # 1993-1999). This is the same source the d26 Aurora runs read from.
+  zarr_dir: "/global/cfs/cdirs/m4259/OFM/ERA5_GLORY"
   zarr_pattern: "era5_glorys_{year}.zarr"
   train_years: [1993, 1994, 1995, 1996, 1997, 1998, 1999, 2000,
                 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008,
@@ -37,10 +37,10 @@ xarray:
   val_years:   [2017, 2018, 2019]
   test_years:  [2020, 2021, 2022]
 
-  # Real full-resolution stats + masks (symlinks resolve to CFS m4259).
-  external_stats_path: "/pscratch/sd/g/gzhao27/OFM/ERA5_GLORY/era5_glorys_stats.nc"
-  ocean_mask_2d_path:  "/pscratch/sd/g/gzhao27/OFM/ERA5_GLORY/era5_glorys_2d_mask.nc"
-  ocean_mask_3d_path:  "/pscratch/sd/g/gzhao27/OFM/ERA5_GLORY/era5_glorys_3d_mask.nc"
+  # Real full-resolution stats + masks (on CFS m4259).
+  external_stats_path: "/global/cfs/cdirs/m4259/OFM/ERA5_GLORY/era5_glorys_stats.nc"
+  ocean_mask_2d_path:  "/global/cfs/cdirs/m4259/OFM/ERA5_GLORY/era5_glorys_2d_mask.nc"
+  ocean_mask_3d_path:  "/global/cfs/cdirs/m4259/OFM/ERA5_GLORY/era5_glorys_3d_mask.nc"
 
   # Dimension name candidates — depth first so it matches GLORYS zarr
   time_dim_candidates:  ['time', 'valid_time', 'datetime', 'step']
@@ -181,8 +181,12 @@ training:
       gradient_accumulation_steps: 1
       gradient_clipping: 1.0
       wall_clock_breakdown: false
+      # bf16 PARAMS (not just autocast): halves activation+param memory so the
+      # full-depth patch-embed conv3d fits 40 GB. Safe because the train script's
+      # Batch.type monkeypatch keeps lat/lon/time fp32 (bf16 would round lon
+      # 359.9->360 and trip the [0,360) check). Matches the d26 recipe.
       bf16:
-        enabled: false
+        enabled: true
       zero_optimization:
         stage: 2
         allgather_partitions: true
