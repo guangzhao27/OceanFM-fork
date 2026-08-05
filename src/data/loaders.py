@@ -583,9 +583,16 @@ def build_era5_glorys_dataloaders(
     batch_size: int = 1,
     num_workers: int = 0,
     sampling_rate: float = 1.0,
+    val_sampling_rate: Optional[float] = None,
 ) -> Dict[str, DataLoader]:
     """
     Build train / val / test DataLoaders for ERA5+GLORYS yearly zarr files.
+
+    `val_sampling_rate` (if given) subsamples ONLY the validation split — used to
+    keep a dense validation curve (val_every=250) cheap without touching train.
+    The val subset is drawn with a fixed seed so every rank selects the same
+    windows (DistributedSampler then splits them consistently) and the curve is
+    comparable across steps/resumes.
 
     Each split receives the zarr paths for its designated year list.
     Windows never cross year boundaries, so the split is clean and deterministic.
@@ -627,16 +634,18 @@ def build_era5_glorys_dataloaders(
         f"val: {len(val_ds)} | test: {len(test_ds)} samples"
     )
 
-    def subsample(ds, rate: float):
-        if rate >= 1.0:
+    def subsample(ds, rate, seed: int = 0):
+        if rate is None or rate >= 1.0:
             return ds
         k = max(1, int(len(ds) * rate))
-        idx = torch.randperm(len(ds))[:k].tolist()
+        g = torch.Generator().manual_seed(seed)  # identical subset on every rank
+        idx = torch.randperm(len(ds), generator=g)[:k].tolist()
         return Subset(ds, idx)
 
-    train_ds = subsample(train_ds, sampling_rate)
-    val_ds   = subsample(val_ds,   sampling_rate)
-    test_ds  = subsample(test_ds,  sampling_rate)
+    val_rate = sampling_rate if val_sampling_rate is None else val_sampling_rate
+    train_ds = subsample(train_ds, sampling_rate, seed=1234)
+    val_ds   = subsample(val_ds,   val_rate,      seed=4321)
+    test_ds  = subsample(test_ds,  sampling_rate, seed=5678)
 
     if use_deepspeed:
         if dist.is_available() and dist.is_initialized():

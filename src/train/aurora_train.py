@@ -564,10 +564,14 @@ def train_with_validation(
         if _is_rank_zero():
             print(f"Loading checkpoint from: {resume_checkpoint_path}")
         
+        # Restore the LR-scheduler state too: with a DeepSpeed cosine/warmup
+        # scheduler configured, relay jobs must continue the SAME curve rather
+        # than restart warmup on every resume. DeepSpeed no-ops this cleanly when
+        # no scheduler is configured (e.g. the legacy Aurora path).
         _, client_state = ds_engine.load_checkpoint(
             resume_checkpoint_path,
             load_optimizer_states=True,
-            load_lr_scheduler_states=False,
+            load_lr_scheduler_states=True,
         )
         
         if client_state is not None:
