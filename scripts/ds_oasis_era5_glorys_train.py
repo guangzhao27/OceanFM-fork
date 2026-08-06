@@ -193,7 +193,12 @@ def main(cfg: DictConfig) -> None:
     if wandb_enabled and is_rank_zero():
         wandb_project = str(getattr(cfg, "wandb", {}).get("project", "oasis-era5-glorys"))
         wandb_name    = cfg.wandb.run_name
+        # Fixed id + resume so every self-resubmit relay hop continues the SAME
+        # wandb run -> ONE continuous loss curve across jobs (each hop otherwise
+        # does a fresh init = a separate run with the same name). global_step is
+        # restored from the checkpoint, so logging continues where it left off.
         wandb_run = wandb.init(project=wandb_project, name=wandb_name,
+                               id=wandb_name, resume="allow",
                                config=OmegaConf.to_container(cfg, resolve=True))
         print(f"WandB run started — log dir: {wandb_run.dir}")
 
