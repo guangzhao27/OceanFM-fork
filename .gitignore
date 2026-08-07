@@ -9,6 +9,8 @@ __pycache__/
 /checkpoints/*
 **/wandb/*
 *.out
+*.err
+visual_output*.txt
 data_processing/test.sh
 outputs/*
 readme.txt
