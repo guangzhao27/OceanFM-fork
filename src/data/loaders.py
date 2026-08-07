@@ -140,6 +140,52 @@ def build_train_val_test_from_filepaths(
     }
 # --------- build loaders ---------
 
+
+def build_train_val_test_finetune(
+    file_paths: List[str],
+    xcfg: XarrayConfig,
+    external_stats_path: str,
+    ocean_mask_2d_path: str,
+    ocean_mask_3d_path: str,
+) -> Dict[str, Dataset]:
+    full_ds = MultiXarrayNextStep(
+        file_paths,
+        xcfg,
+        external_stats_path=external_stats_path,
+        ocean_mask_2d_path=ocean_mask_2d_path,
+        ocean_mask_3d_path=ocean_mask_3d_path,
+        normalise_inputs=xcfg.normalise_inputs,
+        normalise_targets=xcfg.normalise_targets,
+    )
+    print("full_ds normalise_inputs:", full_ds.normalise_inputs)
+    print("full_ds normalise_targets:", full_ds.normalise_targets)
+    train_indices = full_ds.get_split("train")
+    val_indices = full_ds.get_split("val")
+    test_indices = full_ds.get_split("test")
+
+    generator = torch.Generator().manual_seed(42)
+
+    def fixed_subset(indices, count):
+        if len(indices) < count:
+            raise ValueError(
+                f"Requested {count} samples, but split only contains {len(indices)}."
+            )
+
+        permutation = torch.randperm(len(indices), generator=generator)[:count]
+        return [indices[i] for i in permutation.tolist()]
+
+    fixed_train_indices = fixed_subset(train_indices, 1000)
+
+    train_ds = Subset(full_ds, fixed_train_indices)
+    val_ds = Subset(full_ds, val_indices[:200])
+    test_ds = Subset(full_ds, test_indices[:1000])
+    
+    return {
+        'train': train_ds,
+        'val': val_ds, 
+        'test': test_ds
+    }
+
 def parallel_loader(dataset, batch_size: int, num_workers: int, shuffle: bool) -> DataLoader:
     if dist.is_available() and dist.is_initialized():
         sampler = DistributedSampler(
@@ -335,6 +381,78 @@ def build_train_val_test_dataloaders(
     #     pin_memory=True,
     #     collate_fn=collate_xarray_aurora
     # )
+    
+    return {
+        'train': train_loader,
+        'val': val_loader,
+        'test': test_loader
+    }
+
+
+def finetune_dataloaders(
+    file_paths, 
+    xcfg, 
+    use_deepspeed: bool,
+    external_stats_path: str, 
+    ocean_mask_2d_path: str,
+    ocean_mask_3d_path: str,
+    batch_size: int = 4,
+    num_workers: int = 0,
+    sampling_rate: float = 1.0,
+) -> Dict[str, DataLoader]:
+    # this is the standard one for deepspeed parallel training
+    # val loader and test loader batch size is 1
+    
+    datasets = build_train_val_test_finetune(
+        file_paths,
+        xcfg,
+        external_stats_path=external_stats_path,
+        ocean_mask_2d_path=ocean_mask_2d_path,
+        ocean_mask_3d_path=ocean_mask_3d_path,
+    )
+    train_dataset = datasets["train"]
+    val_dataset = datasets["val"]
+    test_dataset = datasets["test"] 
+
+    # Optionally subsample datasets to reduce loader sizes
+    def subsample(ds, rate: float):
+        if rate >= 1.0:
+            return ds
+        n = len(ds)
+        k = max(1, int(n * rate))
+        idx = torch.randperm(n)[:k].tolist()
+        return Subset(ds, idx)
+
+    train_dataset = subsample(train_dataset, sampling_rate)
+    val_dataset = subsample(val_dataset, sampling_rate)
+    test_dataset = subsample(test_dataset, sampling_rate)
+
+    # num_workers = train_cfg.num_workers
+    if use_deepspeed:
+        
+        if dist.is_available() and dist.is_initialized():
+            batch_size = max(1, batch_size // dist.get_world_size())
+        
+        train_loader = parallel_loader(
+            train_dataset,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            shuffle=True
+        )
+        val_loader = parallel_loader(
+            val_dataset,
+            batch_size=batch_size*4,
+            num_workers=num_workers,
+            shuffle=False
+        )
+        test_loader = parallel_loader(
+            test_dataset,
+            batch_size=batch_size*4,
+            num_workers=num_workers,
+            shuffle=False
+        )
+    else:
+        raise NotImplementedError("Non-DeepSpeed training not implemented in this function.")
     
     return {
         'train': train_loader,

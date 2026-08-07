@@ -8,9 +8,10 @@
 #SBATCH --gres=gpu:4
 #SBATCH --nodelist=amphost[003-004]
 
-cd /sdcc/u/gzhao/scratch/OFM/OceanFM
-source ~/.bashrc
-conda activate /sdcc/u/gzhao/scratch/conda/OFM
+module load python/3.12-anaconda-2024.10
+eval "$(conda shell.bash hook)"
+conda deactivate
+conda activate /sdcc/u/mmorrison/.conda/envs/OFM
 
 model_stage=$1 # XS, S, M
 lr=$2
@@ -24,7 +25,7 @@ run_name=$7 # Run name passed from submit_jobs.sh
 export PYTORCH_CUDA_ALLOC_CONF="max_split_size_mb:128,expandable_segments:True"
 
 # Set Triton cache to avoid NFS issues
-export TRITON_CACHE_DIR="/sdcc/u/gzhao/scratch/.triton"
+export TRITON_CACHE_DIR="/hpcgpfs01/scratch/mmorrison/.triton"
 
 # get number of GPUs and nodes from slurm
 NUM_GPUS=$SLURM_GPUS_PER_NODE
@@ -51,7 +52,7 @@ echo "MASTER_PORT = $MASTER_PORT"
 echo "Run name: $run_name"
 echo ""
 
-BASE="/sdcc/u/gzhao/scratch/OMIP-zarr"
+BASE="/hpcgpfs01/scratch/gzhao/OMIP-zarr"
 TRAIN_LIST=$BASE/train_file_list.txt
 TEST_LIST=$BASE/test_file_list.txt
 TRAIN_FILES=$(head -n $N $TRAIN_LIST | \

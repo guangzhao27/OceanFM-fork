@@ -2,11 +2,11 @@ hydra:
   job:
     chdir: false  # ← KEY FIX: Don't change directory
 xarray:
-  var_2d_names: ['tos', 'sos', 'zos', 'uas', 'vas', 'sithick', 'siconc']
-  var_3d_names: ['thetao', 'so', 'uo', 'vo']
+  var_2d_names: [] #empty
+  var_3d_names: ['thetao', 'so']
   static_names: ['ocean_mask_2d']
   static3d_names: ['ocean_mask_3d']  # 3D static vars (e.g. 'ocean_mask_3d'); OASIS-only, empty by default
-  exclude_vars_from_loss: ['uas', 'vas']  # Variables to exclude from loss calculation
+  exclude_vars_from_loss: []  # Variables to exclude from loss calculation empty
   ocean_mask_2d_path: "/pscratch/sd/g/gzhao27/OFM/data/sos_mask_time0.nc"
   ocean_mask_3d_path: "/pscratch/sd/g/gzhao27/OFM/data/so_mask_time0.nc"
   external_stats_path: "/pscratch/sd/g/gzhao27/OFM/data/summary_statistics.nc"
@@ -15,7 +15,7 @@ xarray:
   normalise_inputs: true
   normalise_targets: true
   history: 2
-  horizon: 1
+  horizon: 0 
   step: 1
   select_levels: null
   time_dim_candidates: ['time', 'valid_time', 'datetime', 'step']

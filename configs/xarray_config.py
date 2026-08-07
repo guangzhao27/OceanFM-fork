@@ -3,13 +3,13 @@ from typing import Tuple, Optional, List
 
 @dataclass
 class XarrayConfig:
-    var_2d_names: Tuple[str, ...] = ('tos', 'sos', 'zos', 'uas', 'vas', 'sithick', 'siconc',)
-    var_3d_names: Tuple[str, ...] = ('thetao', 'so', 'uo', 'vo',)
+    var_2d_names: Tuple[str, ...] = ()
+    var_3d_names: Tuple[str, ...] = ('thetao', 'so')
     static_names: Tuple[str, ...] = ("sea_mask", )
     static3d_names: Tuple[str, ...] = ()  # 3D static vars (e.g. 3D ocean mask); OASIS-only, empty by default
 
     history: int = 2          # frames used as input
-    horizon: int = 1          # predict steps
+    horizon: int = 0          # predict steps
     step: int = 1             # stride between frames 
     select_levels: Optional[List[int]] = None  # depth level; None = all
     
