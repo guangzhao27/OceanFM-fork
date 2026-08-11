@@ -264,6 +264,7 @@ def main(cfg: DictConfig) -> None:
             final_test=True,
             save_predictions=bool(getattr(train_cfg, "validate_only", False)),
             ds_engine=ds_engine,
+            exclude_vars=xcfg.get("exclude_vars_from_loss", None),
         )
         print(f"Test metrics: {test_metrics}")
 

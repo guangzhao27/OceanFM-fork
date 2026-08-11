@@ -598,6 +598,7 @@ def train_with_validation(
             ds_engine=ds_engine,
             final_test=False,
             save_predictions=True,
+            exclude_vars=exclude_vars,
         )
         # how to save val_metrics['predictions']
         print("val_metrics loss:", val_metrics["loss"])
@@ -687,6 +688,7 @@ def train_with_validation(
                     use_bf16=use_bf16,
                     step=global_step,
                     ds_engine=ds_engine,
+                    exclude_vars=exclude_vars,
                 )
                 
                 # Save checkpoint with state info for resuming
