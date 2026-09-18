@@ -146,6 +146,9 @@ class OASIS(torch.nn.Module):
         self.patch_size = patch_size
         self.surf_stats = surf_stats or dict()
         self.max_history_size = max_history_size
+        # Predict the change from the last input frame instead of the next state.
+        # Off by default; set by src/models/oasis_wrappers.py from the config.
+        self.residual_prediction = False
         self.timestep = timestep
         self.use_lora = use_lora
         self.positive_surf_vars = positive_surf_vars
@@ -379,8 +382,47 @@ class OASIS(torch.nn.Module):
         return batch
 
     def _post_decoder_hook(self, batch: Batch, pred: Batch) -> Batch:
-        """Transform the prediction right after the decoder."""
-        return pred
+        """Transform the prediction right after the decoder.
+
+        When ``self.residual_prediction`` is set, the decoder output is treated as
+        the CHANGE from the last input frame rather than the next state itself::
+
+            prediction = x_t + decoder_output
+
+        This costs nothing at inference and changes what the network has to learn:
+        at initialisation the heads emit ~0, so the model starts out reproducing
+        its input, i.e. exactly a persistence forecast. Without it the model must
+        reconstruct the entire ocean state through the encoder bottleneck before it
+        can express any forecast at all, and day-to-day change is only ~0.1-1% of
+        the field.
+
+        The addition is forced to FP32. With DeepSpeed bf16 params the batch and
+        the prediction are both bf16, whose spacing near 1.0 is ~0.0078 -- larger
+        than the residual itself at depth (~0.0012 in z units), which therefore
+        rounds away to exactly zero while training still appears to proceed
+        normally. Shallow residuals survive but pick up 18-24% quantisation error.
+
+        ``batch`` is already cropped (``Batch.crop`` runs before the encoder), so
+        its spatial dims match ``pred`` with no alignment needed, and it still
+        holds the ORIGINAL inputs -- the positive-variable clamps were applied to
+        a separate ``transformed_batch``.
+        """
+        if not getattr(self, "residual_prediction", False):
+            return pred
+
+        def _add(p: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            # b is (B, T, ...); take the last history frame -> (B, 1, ...).
+            return p.float() + b[:, -1:].float()
+
+        return dataclasses.replace(
+            pred,
+            surf_vars={
+                k: _add(v, batch.surf_vars[k]) for k, v in pred.surf_vars.items()
+            },
+            atmos_vars={
+                k: _add(v, batch.atmos_vars[k]) for k, v in pred.atmos_vars.items()
+            },
+        )
 
     def configure_activation_checkpointing(self):
         """Configure activation checkpointing.

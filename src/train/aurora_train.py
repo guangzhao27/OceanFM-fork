@@ -14,6 +14,51 @@ from pathlib import Path
 from deepspeed.profiling.flops_profiler import FlopsProfiler
 import numpy as np
 
+
+class _IndexListSampler(torch.utils.data.Sampler):
+    """Yield a fixed, precomputed list of dataset indices."""
+
+    def __init__(self, indices):
+        self.indices = list(indices)
+
+    def __iter__(self):
+        return iter(self.indices)
+
+    def __len__(self):
+        return len(self.indices)
+
+
+def _loader_skipping(loader: DataLoader, n_batches: int) -> DataLoader:
+    """The same loader for ONE epoch, minus its first `n_batches`, WITHOUT loading them.
+
+    Resume used to restart an interrupted epoch from batch 0 (only
+    `{global_step, epoch, best_val_loss}` were checkpointed), so every relay hop
+    that died mid-epoch retrained the head of that epoch. On `oasis_arm3_res` this
+    ran the job past its cosine horizon to step 25500 with the epoch counter at ~7,
+    `DONE` never written, and the head of each interrupted epoch seen several times
+    (log.md 2026-09-14).
+
+    Skipping has to happen at the sampler, not by iterating: the loop is
+    loader-bound, so consuming ~1000 batches just to discard them would cost hours.
+    Exactness relies on the sampler's order being reproducible for the epoch —
+    true for `DistributedSampler` after `set_epoch(epoch)` (seeded by seed+epoch),
+    and for the `SequentialSampler` the non-distributed path gets from
+    `shuffle=None`. Call this AFTER `set_epoch`.
+    """
+    rest = list(iter(loader.sampler))[n_batches * loader.batch_size:]
+    kw = dict(
+        batch_size=loader.batch_size,
+        sampler=_IndexListSampler(rest),
+        num_workers=loader.num_workers,
+        pin_memory=loader.pin_memory,
+        collate_fn=loader.collate_fn,
+        drop_last=loader.drop_last,
+    )
+    if loader.num_workers > 0:
+        kw["prefetch_factor"] = loader.prefetch_factor
+        kw["persistent_workers"] = loader.persistent_workers
+    return DataLoader(loader.dataset, **kw)
+
 # def train(
 #     loader: DataLoader,
 #     model, 
@@ -84,6 +129,7 @@ def validate(
     save_predictions: bool = False,
     hold_out: bool = False,
     exclude_vars: Optional[list] = None,
+    loss_kwargs: Optional[Dict] = None,
 ) -> Dict[str, float]:
     """
     Validation function with proper distributed training support.
@@ -129,7 +175,7 @@ def validate(
                 batch_in = batch_in.to(current_device)
                 batch_tgt = batch_tgt.to(current_device)
                 pred = ds_engine(batch_in)
-                loss = next_step_loss(pred, batch_tgt, exclude_vars=exclude_vars)
+                loss = next_step_loss(pred, batch_tgt, exclude_vars=exclude_vars, **(loss_kwargs or {}))
                 metrics = next_step_metrics(pred, batch_tgt, exclude_vars=exclude_vars)
                 
             else:
@@ -138,7 +184,7 @@ def validate(
                 
                 with torch.amp.autocast(device_type='cuda', dtype=torch.bfloat16) if use_autocast else contextlib.nullcontext():
                     pred = model.forward(batch_in)
-                    loss = next_step_loss(pred, batch_tgt, exclude_vars=exclude_vars)
+                    loss = next_step_loss(pred, batch_tgt, exclude_vars=exclude_vars, **(loss_kwargs or {}))
                     metrics = next_step_metrics(pred, batch_tgt, exclude_vars=exclude_vars)
             
             total_loss += loss.item()
@@ -465,12 +511,13 @@ def train_step(
     use_bf16, 
     ds_engine = None,
     exclude_vars = None,
+    loss_kwargs = None,
 ):
     if ds_engine is not None:
         batch_in = batch_in.to(ds_engine.local_rank)
         batch_tgt = batch_tgt.to(ds_engine.local_rank)
         pred = ds_engine(batch_in) # TODO: aurora not support bf16, need a wrapper function
-        loss = next_step_loss(pred, batch_tgt, exclude_vars=exclude_vars)
+        loss = next_step_loss(pred, batch_tgt, exclude_vars=exclude_vars, **(loss_kwargs or {}))
         ds_engine.backward(loss)
         ds_engine.step()
     else:
@@ -485,7 +532,7 @@ def train_step(
             else contextlib.nullcontext()
         ):
             pred = model.forward(batch_in)
-            loss = next_step_loss(pred, batch_tgt, exclude_vars=exclude_vars)
+            loss = next_step_loss(pred, batch_tgt, exclude_vars=exclude_vars, **(loss_kwargs or {}))
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
@@ -510,6 +557,7 @@ def train_with_validation(
     resume_checkpoint_path: Optional[str] = None,
     validate_only: bool = False,
     exclude_vars: Optional[list] = None,
+    loss_kwargs: Optional[Dict] = None,
 ):
     """
     Training loop with periodic validation based on training steps.
@@ -554,6 +602,7 @@ def train_with_validation(
     best_ckpt_path = None
     global_step = 0
     start_epoch = 0
+    resume_batches = 0  # batches of `start_epoch` already trained before the resume
 
     # Prepare checkpoint directory
     ckpt_dir = Path(__file__).resolve().parents[2] / f'checkpoints/{run_name}'
@@ -577,10 +626,19 @@ def train_with_validation(
         if client_state is not None:
             global_step = client_state.get('global_step', 0)
             start_epoch = client_state.get('epoch', 0)
+            if 'batch_idx' in client_state:
+                resume_batches = int(client_state['batch_idx'])
+            elif _is_rank_zero():
+                print("[resume] WARNING: checkpoint predates batch_idx tracking; the "
+                      "interrupted epoch will be replayed from batch 0.")
+            if resume_batches >= len(train_loader):   # saved on the epoch's last batch
+                start_epoch += 1
+                resume_batches = 0
             best_val_loss = client_state.get('best_val_loss', float('inf'))
             
             if _is_rank_zero():
-                print(f"Resumed from checkpoint: global_step={global_step}, epoch={start_epoch}, best_val_loss={best_val_loss:.4f}")
+                print(f"Resumed from checkpoint: global_step={global_step}, epoch={start_epoch}, "
+                      f"batch={resume_batches}/{len(train_loader)}, best_val_loss={best_val_loss:.4f}")
         else:
             raise ValueError("No client_state found in the checkpoint to resume training state.")
         # Restore random seed for reproducibility
@@ -599,6 +657,7 @@ def train_with_validation(
             final_test=False,
             save_predictions=True,
             exclude_vars=exclude_vars,
+            loss_kwargs=loss_kwargs,
         )
         # how to save val_metrics['predictions']
         print("val_metrics loss:", val_metrics["loss"])
@@ -608,6 +667,12 @@ def train_with_validation(
         print(step)
         if hasattr(train_loader, 'sampler') and hasattr(train_loader.sampler, 'set_epoch'):
             train_loader.sampler.set_epoch(step)
+        # Continue an interrupted epoch where it stopped instead of replaying it.
+        skip = resume_batches if step == start_epoch else 0
+        epoch_loader = _loader_skipping(train_loader, skip) if skip else train_loader
+        if skip and _is_rank_zero():
+            print(f"[resume] epoch {step}: skipping {skip} already-trained batches, "
+                  f"{len(epoch_loader)} remain")
         
         if ds_engine is not None:
             ds_engine.train()
@@ -620,7 +685,9 @@ def train_with_validation(
         # log_flops = 0.0
         log_time = 0.0
         
-        for batch_idx, (batch_in, batch_tgt) in enumerate(train_loader):
+        # start=skip keeps batch_idx an index into the FULL epoch, so the
+        # "last batch of the last epoch" validation check below stays correct.
+        for batch_idx, (batch_in, batch_tgt) in enumerate(epoch_loader, start=skip):
             
             if global_step % log_every == 0:
                 torch.cuda.reset_peak_memory_stats()
@@ -639,6 +706,7 @@ def train_with_validation(
                 use_bf16=use_bf16,
                 ds_engine=ds_engine,
                 exclude_vars=exclude_vars,
+                loss_kwargs=loss_kwargs,
             )
             
             # prof.stop_profile()
@@ -689,6 +757,7 @@ def train_with_validation(
                     step=global_step,
                     ds_engine=ds_engine,
                     exclude_vars=exclude_vars,
+                    loss_kwargs=loss_kwargs,
                 )
                 
                 # Save checkpoint with state info for resuming
@@ -698,6 +767,7 @@ def train_with_validation(
                     client_state={
                         'global_step': global_step,
                         'epoch': step,
+                        'batch_idx': batch_idx + 1,
                         'best_val_loss': best_val_loss,
                     }
                 )
@@ -712,6 +782,7 @@ def train_with_validation(
                         client_state={
                             'global_step': global_step,
                             'epoch': step,
+                            'batch_idx': batch_idx + 1,
                             'best_val_loss': best_val_loss,
                         }
                     )

@@ -37,6 +37,7 @@ import hydra
 from src.models.oasis_wrappers import build_oasis_model
 from src.models.oasis import Batch as _OASISBatch
 from src.data.loaders import build_era5_glorys_dataloaders
+from src.train.loss import alpha_depth_weight
 from src.train.aurora_train import train_with_validation, validate
 import wandb
 import torch
@@ -131,7 +132,13 @@ def main(cfg: DictConfig) -> None:
     # Build OASIS model (feeds ocean_mask_3d as a 3D static var if configured)
     # ------------------------------------------------------------------
     use_small = bool(train_cfg.get("use_small_model", False))
-    model     = build_oasis_model(xcfg, model_cfg, use_small_model=use_small)
+    residual  = bool(getattr(train_cfg, "residual_prediction", False))
+    model     = build_oasis_model(xcfg, model_cfg, use_small_model=use_small,
+                                  residual_prediction=residual)
+    if is_rank_zero():
+        print(f"[model] residual_prediction={residual}"
+              + ("  (prediction = x_t + decoder_output; at init this IS persistence)"
+                 if residual else "  (predicting the absolute state)"))
 
     total_params = sum(p.numel() for p in model.parameters())
     print(f"OASIS model built — total parameters: {total_params / 1e9:.3f} B")
@@ -203,6 +210,65 @@ def main(cfg: DictConfig) -> None:
         print(f"WandB run started — log dir: {wandb_run.dir}")
 
     # ------------------------------------------------------------------
+    # Loss shaping.
+    #
+    # `volume_weighting` supplies the cos(lat) cell-area term (and, on its own,
+    # a bare dz term for 3D vars -- correct only under POOLED normalisation).
+    #
+    # `depth_weight_alpha` selects the 3D depth weight under PER-DEPTH
+    # normalisation: w_l = [dz_l * sigma_l^2]^alpha, mean-normalised.
+    #   alpha = 1  volume-integrated squared PHYSICAL error (AMOC/heat content).
+    #              Algebraically identical to pooled normalisation + bare dz --
+    #              per-depth normalisation just gives the network a better
+    #              conditioned representation of the same objective (deep thetao
+    #              spans z +-1 instead of +-0.06). Verified to 2e-16.
+    #   alpha = 0  every level equal. Not a physical quantity, but it keeps the
+    #              objective off whatever dz*sigma^2 happens to peak at (~156 m).
+    # Run 1 uses alpha = 0 for clean attribution against the previous runs.
+    #
+    # The sigma_l used here is the dataset's OWN per-depth std, so the weight can
+    # never drift out of sync with how the targets were normalised.
+    # ------------------------------------------------------------------
+    alpha = float(getattr(train_cfg, "depth_weight_alpha", 1.0))
+    # `sampling_rate < 1` wraps the dataset in one or more torch Subsets, which do
+    # not forward attribute access — unwrap to the Era5GlorysZarrDataset that owns
+    # the per-depth stats.
+    _dsobj = train_loader.dataset
+    while hasattr(_dsobj, "dataset") and not hasattr(_dsobj, "stats_3d"):
+        _dsobj = _dsobj.dataset
+    depth_weights = {
+        v: alpha_depth_weight(_dsobj.levels, _dsobj.stats_3d[v]["std"],
+                              alpha, torch.device("cpu"), torch.float32)
+        for v in _dsobj.var_3d_names
+    }
+    if bool(getattr(xcfg, "single_depth_stat", False)) and alpha != 1.0:
+        raise SystemExit(
+            "single_depth_stat=true pools sigma across depth, so the sigma_l^2 "
+            "factor in depth_weight_alpha is a constant and alpha stops meaning "
+            f"what it says (got alpha={alpha}). Set single_depth_stat=false for "
+            "per-depth normalisation, or depth_weight_alpha=1.0."
+        )
+
+    loss_kwargs = {
+        "volume_weighting": bool(getattr(train_cfg, "volume_weighting", False)),
+        "var_weights": (
+            OmegaConf.to_container(train_cfg.var_loss_weights, resolve=True)
+            if getattr(train_cfg, "var_loss_weights", None) else None
+        ),
+        "depth_weights": depth_weights,
+    }
+    if is_rank_zero():
+        print(f"[loss] volume_weighting={loss_kwargs['volume_weighting']} "
+              f"depth_weight_alpha={alpha} "
+              f"single_depth_stat={bool(getattr(xcfg, 'single_depth_stat', False))}")
+        print(f"[loss] var_weights={loss_kwargs['var_weights']}")
+        _w = depth_weights[_dsobj.var_3d_names[0]]
+        print(f"[loss] depth weight ({_dsobj.var_3d_names[0]}, {len(_w)} levels): "
+              f"min {_w.min():.4f} max {_w.max():.4f} "
+              f"argmax level {int(_w.argmax())} "
+              f"({_dsobj.levels[int(_w.argmax())]:.1f} m)")
+
+    # ------------------------------------------------------------------
     # Train (returns only on CLEAN completion of the epoch loop)
     # ------------------------------------------------------------------
     model, best_val, ckpt_dir, ds_engine = train_with_validation(
@@ -221,6 +287,7 @@ def main(cfg: DictConfig) -> None:
         resume_checkpoint_path=getattr(train_cfg, "resume_checkpoint_path", None),
         validate_only=bool(getattr(train_cfg, "validate_only", False)),
         exclude_vars=xcfg.get("exclude_vars_from_loss", None),
+        loss_kwargs=loss_kwargs,
     )
     print(f"Training done — best val loss: {best_val}")
 
@@ -265,6 +332,7 @@ def main(cfg: DictConfig) -> None:
             save_predictions=bool(getattr(train_cfg, "validate_only", False)),
             ds_engine=ds_engine,
             exclude_vars=xcfg.get("exclude_vars_from_loss", None),
+            loss_kwargs=loss_kwargs,
         )
         print(f"Test metrics: {test_metrics}")
 

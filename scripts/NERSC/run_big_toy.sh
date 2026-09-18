@@ -8,7 +8,7 @@
 #SBATCH --account=m4259_g
 
 cd /pscratch/sd/g/gzhao27/OFM
-source ~/anaconda3/etc/profile.d/conda.sh
+source /pscratch/sd/g/gzhao27/anaconda3/etc/profile.d/conda.sh
 conda activate OFM
 
 # PyTorch memory optimization

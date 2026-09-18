@@ -85,6 +85,44 @@ class Era5GlorysZarrDataset(Dataset):
         self.normalise_inputs  = normalise_inputs
         self.normalise_targets = normalise_targets
 
+        # Exclude land from the loss by leaving NaN in the TARGETS (inputs are
+        # always filled — the model cannot take NaN). See __getitem__ for the
+        # full rationale. Default False preserves the historical behaviour of
+        # every run up to and including oasis_d26_S_run01/global_step6500, whose
+        # loss was computed over the whole grid, land included.
+        self.mask_land_in_targets: bool = bool(
+            getattr(cfg, "mask_land_in_targets", False)
+        )
+
+        # Restrict the sea-ice VELOCITY targets to the ice footprint (see
+        # __getitem__). Requires mask_land_in_targets, since it works by leaving
+        # NaN in the target for the loss to skip. Default False = legacy.
+        # Sea-ice fields whose NaN in ice-free water means "zero", not "missing".
+        # GLORYS writes NaN wherever there is no ice; for concentration and
+        # thickness that is a physical zero, so mean-filling them is simply
+        # wrong — it told the model that the ~79% of the ocean without ice has
+        # the concentration of typical pack ice. usi/vsi are deliberately NOT in
+        # this list: the velocity OF ice where no ice exists is undefined, not
+        # zero (same category as land), and is handled by masking the loss.
+        self.ice_zero_fill_vars = tuple(
+            getattr(cfg, "ice_zero_fill_vars", ("siconc", "sithick")) or ()
+        )
+        # Ice-free water is filled with a physical zero in the INPUT only. The
+        # target is left to mask_ice_velocity (ice velocity without ice has no
+        # true value, so it must not be scored) -- but the input has to be SOME
+        # number, and it must be the same number in every year. It is not, by
+        # default: GLORYS stores ~0 over ice-free ocean before 2016 and NaN from
+        # 2016 on, and the NaN branch mean-fills. Those agree only while the mean
+        # is ~0; once usi/vsi carry ice-conditional stats (mean 0.0033, sigma
+        # 0.102) they differ by 0.032 z-units across 84% of the ocean, and the
+        # train years straddle the break while the val years do not.
+        self.ice_zero_fill_input_vars = tuple(
+            getattr(cfg, "ice_zero_fill_input_only_vars", ("usi", "vsi")) or ()
+        )
+        self.mask_ice_velocity: bool = bool(getattr(cfg, "mask_ice_velocity", False))
+        self.ice_ref_var: str = str(getattr(cfg, "ice_ref_var", "siconc"))
+        self.ice_velocity_vars = tuple(getattr(cfg, "ice_velocity_vars", ("usi", "vsi")))
+
         # Depth downsampling (memory lever — NOT lat/lon). Keep a subset of the
         # native depth levels so the 3D input tensor + patch-embedding shrink
         # proportionally. Defaults below keep all levels (no behaviour change).
@@ -334,6 +372,19 @@ class Era5GlorysZarrDataset(Dataset):
     # Mask application
     # ------------------------------------------------------------------
 
+    def _fill_ice_free_zero(self, arr: np.ndarray) -> np.ndarray:
+        """Set NaN over OCEAN to a physical 0, leaving land NaN.
+
+        Must run BEFORE the land mask and normalisation: afterwards the two
+        kinds of NaN are indistinguishable, and the mean-fill would turn
+        ice-free water into "average pack ice". Land is left alone — there the
+        value really is undefined, and the neutral mean-fill is correct (a
+        sharp value at the coastline would inject a spurious gradient into the
+        patch-embedding convolution, which is exactly what neutral fill avoids).
+        """
+        ocean = self.ocean_mask_2d.bool().numpy()          # (1, H, W)
+        return np.where(~np.isfinite(arr) & ocean, 0.0, arr)
+
     def _apply_mask_2d(self, arr: np.ndarray) -> torch.Tensor:
         """arr: (1, T, H, W) → masked tensor."""
         t = torch.from_numpy(arr)
@@ -352,17 +403,21 @@ class Era5GlorysZarrDataset(Dataset):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _norm_2d(x: torch.Tensor, mean: float, std: float) -> torch.Tensor:
+    def _norm_2d(x: torch.Tensor, mean: float, std: float,
+                 fill_nan: bool = True) -> torch.Tensor:
         m = torch.as_tensor(mean, dtype=x.dtype).view(1, 1, 1, 1)
         s = torch.as_tensor(max(float(std), EPS), dtype=x.dtype).view(1, 1, 1, 1)
-        x = torch.where(torch.isfinite(x), x, m)
+        if fill_nan:
+            x = torch.where(torch.isfinite(x), x, m)
         return (x - m) / s
 
     @staticmethod
-    def _norm_3d(x: torch.Tensor, mean_l: np.ndarray, std_l: np.ndarray) -> torch.Tensor:
+    def _norm_3d(x: torch.Tensor, mean_l: np.ndarray, std_l: np.ndarray,
+                 fill_nan: bool = True) -> torch.Tensor:
         m = torch.from_numpy(mean_l).to(x.dtype).view(1, 1, -1, 1, 1)
         s = torch.from_numpy(np.maximum(std_l, EPS)).to(x.dtype).view(1, 1, -1, 1, 1)
-        x = torch.where(torch.isfinite(x), x, m)
+        if fill_nan:
+            x = torch.where(torch.isfinite(x), x, m)
         return (x - m) / s
 
     # ------------------------------------------------------------------
@@ -383,13 +438,49 @@ class Era5GlorysZarrDataset(Dataset):
         # Returns (var, input_tensor, target_tensor). Keeping the whole pipeline in
         # one worker lets us run all variables concurrently (the read dominates and
         # is the parallelism win); the read is the GIL-releasing, OST-bound part.
+        # Inputs ALWAYS keep the NaN-fill: the model cannot consume NaN (it would
+        # propagate through the whole forward pass). Targets keep NaN when
+        # `mask_land_in_targets` is set, so the land points stay invisible to
+        # `mse_ignore_nan`/`rel_mse_ignore_nan` and the loss is computed on ocean
+        # only. Without it the fill turns land into a constant 0 that IS finite,
+        # the "ignore_nan" masking silently becomes a no-op, and ~43% of the 3D
+        # loss budget is spent learning to emit 0 over land.
+        fill_tgt_nan = not self.mask_land_in_targets
+
+        # Sea-ice velocity needs the ICE mask, not the ocean mask. GLORYS leaves
+        # siconc/sithick as NaN wherever there is no ice, but fills usi/vsi with
+        # 0 — so without this, ~80% of the "valid" usi/vsi points are ice-free
+        # ocean where the model is merely being asked to reproduce a structural
+        # zero. Take the ice footprint from the reference variable's own NaN
+        # pattern at the TARGET step (it moves with the ice edge), so all four
+        # ice variables end up masked identically and no threshold is invented.
+        want_ice_mask = self.mask_ice_velocity and self.mask_land_in_targets
+        ice_nan = {}
+
         def _proc_2d(var: str):
-            inp = self._apply_mask_2d(self._load_2d_window(store, inp_t_start, self.history, var))
-            tgt = self._apply_mask_2d(self._load_2d_window(store, tgt_t_start, 1, var))
+            raw_i = self._load_2d_window(store, inp_t_start, self.history, var)
+            raw_t = self._load_2d_window(store, tgt_t_start, 1, var)
+            if want_ice_mask and var == self.ice_ref_var:
+                # Capture the ice footprint from the RAW target, before either
+                # the ice-free zero fill or normalisation — both erase exactly
+                # the NaNs that mark the ice edge. (The reference variable is
+                # siconc, which is itself zero-filled below, so capturing after
+                # the fill would silently degrade this to a land mask and the
+                # ice-velocity masking would quietly stop working.)
+                ice_nan["mask"] = torch.from_numpy(~np.isfinite(raw_t))
+            if var in self.ice_zero_fill_vars:
+                raw_i = self._fill_ice_free_zero(raw_i)
+                raw_t = self._fill_ice_free_zero(raw_t)
+            elif var in self.ice_zero_fill_input_vars:
+                # Input only -- the target keeps its NaN so the ice mask can drop it.
+                raw_i = self._fill_ice_free_zero(raw_i)
+            inp = self._apply_mask_2d(raw_i)
+            tgt = self._apply_mask_2d(raw_t)
             if self.normalise_inputs:
                 inp = self._norm_2d(inp, self.stats_2d[var]["mean"], self.stats_2d[var]["std"])
             if self.normalise_targets:
-                tgt = self._norm_2d(tgt, self.stats_2d[var]["mean"], self.stats_2d[var]["std"])
+                tgt = self._norm_2d(tgt, self.stats_2d[var]["mean"], self.stats_2d[var]["std"],
+                                    fill_nan=fill_tgt_nan)
             return var, inp, tgt
 
         def _proc_3d(var: str):
@@ -398,7 +489,8 @@ class Era5GlorysZarrDataset(Dataset):
             if self.normalise_inputs:
                 inp = self._norm_3d(inp, self.stats_3d[var]["mean"], self.stats_3d[var]["std"])
             if self.normalise_targets:
-                tgt = self._norm_3d(tgt, self.stats_3d[var]["mean"], self.stats_3d[var]["std"])
+                tgt = self._norm_3d(tgt, self.stats_3d[var]["mean"], self.stats_3d[var]["std"],
+                                    fill_nan=fill_tgt_nan)
             return var, inp, tgt
 
         tasks = [(_proc_2d, v) for v in self.var_2d_names] + \
@@ -409,6 +501,11 @@ class Era5GlorysZarrDataset(Dataset):
                 results = list(ex.map(lambda t: t[0](t[1]), tasks))
         else:
             results = [fn(v) for fn, v in tasks]
+
+        if want_ice_mask and "mask" in ice_nan:
+            for _v, _i, _t in results:
+                if _v in self.ice_velocity_vars:
+                    _t.masked_fill_(ice_nan["mask"], float("nan"))
 
         var_2d_in:  Dict[str, torch.Tensor] = {}
         var_2d_tgt: Dict[str, torch.Tensor] = {}

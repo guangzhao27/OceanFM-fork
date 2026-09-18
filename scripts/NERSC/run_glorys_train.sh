@@ -14,7 +14,7 @@
 #   sbatch scripts/NERSC/run_glorys_train.sh S 5e-4 20 aurora-glorys null glorys_run_01
 
 cd /pscratch/sd/g/gzhao27/OFM
-source ~/anaconda3/etc/profile.d/conda.sh
+source /pscratch/sd/g/gzhao27/anaconda3/etc/profile.d/conda.sh
 conda activate OFM
 
 model_stage=${1:-XXS}           # XS, S, M, L

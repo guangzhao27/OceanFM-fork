@@ -34,7 +34,7 @@ cd /pscratch/sd/g/gzhao27/OFM
 # Disable nounset around conda: conda's deactivate hooks reference unset
 # vars (e.g. CONDA_BACKUP_CXX) and would abort under `set -u`.
 set +u
-source ~/anaconda3/etc/profile.d/conda.sh
+source /pscratch/sd/g/gzhao27/anaconda3/etc/profile.d/conda.sh
 conda activate /pscratch/sd/g/gzhao27/conda/OFM_py311_zarr3
 set -u
 

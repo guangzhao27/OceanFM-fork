@@ -11,7 +11,7 @@
 #SBATCH --job-name=oasis_era5_glorys
 #SBATCH --output=logs/oasis_era5_glorys_%j.out
 #SBATCH --error=logs/oasis_era5_glorys_%j.err
-#SBATCH --mail-type=END,FAIL,TIME_LIMIT_90
+#SBATCH --mail-type=END,FAIL
 #SBATCH --mail-user=gzhao@bnl.gov
 
 # ---------------------------------------------------------------------------
@@ -60,7 +60,7 @@ cd "$REPO"
 
 # --- conda (disable nounset around conda hooks) ---
 set +u
-source ~/anaconda3/etc/profile.d/conda.sh
+source /pscratch/sd/g/gzhao27/anaconda3/etc/profile.d/conda.sh
 conda activate /pscratch/sd/g/gzhao27/conda/OFM_train_gpu_zarr3
 set -u
 

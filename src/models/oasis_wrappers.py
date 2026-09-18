@@ -8,13 +8,18 @@ import warnings
 from src.models.oasis import OASIS, OASISPretrained, OASISSmallPretrained  # noqa: F401
 
 
-def build_oasis_model(xcfg, model_cfg, use_small_model=False) -> OASIS:
+def build_oasis_model(xcfg, model_cfg, use_small_model=False,
+                      residual_prediction: bool = False) -> OASIS:
     """Construct an OASIS model from the xarray config and a model-stage config.
 
     Args:
         xcfg: The `cfg.xarray` config (variable names, static names, ...).
         model_cfg: The `cfg.model_stages[stage]` config (depths, heads, embed_dim, ...).
         use_small_model (bool): Build the small debug configuration.
+        residual_prediction (bool): Predict the change from the last input frame,
+            `prediction = x_t + decoder_output`, instead of the next state itself.
+            See `OASIS._post_decoder_hook`. At initialisation this makes the model
+            a persistence forecast rather than a climatological-mean one.
     """
     surf_vars = tuple(xcfg.var_2d_names)
     atmos_vars = tuple(xcfg.var_3d_names)
@@ -51,4 +56,5 @@ def build_oasis_model(xcfg, model_cfg, use_small_model=False) -> OASIS:
             stabilise_level_agg=False,
             max_history_size=model_cfg.max_history_size,
         )
+    model.residual_prediction = bool(residual_prediction)
     return model

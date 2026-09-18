@@ -23,3 +23,7 @@ CLAUDE.local.md
 .claude/settings.local.json
 /.claude/*
 /tests/*
+
+# Third-party model repos + weights (XiHe: ~9 GB ONNX), fetched by their own download scripts
+/external/
+/ERA5_GLORY/

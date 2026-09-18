@@ -8,7 +8,7 @@
 #SBATCH --gpus-per-node=4
 
 cd /pscratch/sd/g/gzhao27/OFM
-source ~/anaconda3/etc/profile.d/conda.sh
+source /pscratch/sd/g/gzhao27/anaconda3/etc/profile.d/conda.sh
 conda activate OFM
 
 model_stage=$1 # XS, S, M

@@ -37,8 +37,30 @@ xarray:
   val_years:   [2017, 2018, 2019]
   test_years:  [2020, 2021, 2022]
 
-  # Real full-resolution stats + masks (on CFS m4259).
-  external_stats_path: "/global/cfs/cdirs/m4259/OFM/ERA5_GLORY/era5_glorys_stats.nc"
+  # Real full-resolution stats + masks (on CFS m4259). Two patches applied, each
+  # making a variable's stats match the domain the LOSS actually scores it on:
+  #
+  #  1. siconc/sithick -> recomputed over the FULL ocean with ice-free water as a
+  #     physical zero (data_processing/patch_ice_stats.py). They are scored
+  #     everywhere, and ice-free water genuinely has zero concentration/thickness.
+  #     The original had them conditional on ice: siconc mean 0.82 = typical pack
+  #     ice, so mean-filling told the model the open ocean was 82% ice-covered.
+  #
+  #  2. usi/vsi -> recomputed CONDITIONAL ON ICE, i.e. only where siconc is finite
+  #     (data_processing/patch_ice_velocity_stats.py), because mask_ice_velocity
+  #     scores them only there. The original values were whole-ocean statistics:
+  #     the stats sample years all predate a DATA CONVENTION BREAK AT 2016, before
+  #     which GLORYS stores ~0 (not NaN) over ice-free ocean for the ice
+  #     velocities -- finite on 99.99% of ocean in 1993-2015 vs ~15.5% from 2016.
+  #     sigma: usi 0.045638 -> 0.102079, vsi 0.042885 -> 0.092465; the old
+  #     z-scores were inflated ~2.2x and their loss terms ~5x.
+  #     NB the footprint MUST come from siconc (convention-stable across the whole
+  #     record), never from usi's own NaN pattern -- which is exactly why
+  #     ice_ref_var is siconc below. Keying off usi's own NaNs would silently
+  #     compute a different loss before and after 2016.
+  #
+  # The other 34 stat arrays are byte-identical to the original file.
+  external_stats_path: "/pscratch/sd/g/gzhao27/OFM/ERA5_GLORY/era5_glorys_stats_icefix2.nc"
   ocean_mask_2d_path:  "/global/cfs/cdirs/m4259/OFM/ERA5_GLORY/era5_glorys_2d_mask.nc"
   ocean_mask_3d_path:  "/global/cfs/cdirs/m4259/OFM/ERA5_GLORY/era5_glorys_3d_mask.nc"
 
@@ -50,11 +72,75 @@ xarray:
 
   # GLORYS native depth axis has 50 levels.
   level_num: 50
-  # d26 memory recipe: keep 26 of 50 levels (every 2nd level 0..48 + bottom 49).
-  # The 3D data, per-depth stats, and the 3D ocean mask are all subset to these.
+  # d25 recipe: every 2nd level 0..48. The 3D data, per-depth stats, and the 3D
+  # ocean mask are all subset to these.
+  #
+  # Native level 49 (5727.9 m) WAS included (the old "d26" list) but is dropped:
+  # GLORYS itself has ZERO finite points there — verified against the raw zarr,
+  # the 3D mask, and the stats file (mean=std=0). It was a dead input channel and
+  # a dead output channel. Runs up to oasis_d26_S_run01/global_step6500 used the
+  # 26-level list; a checkpoint from those still loads here (level count is not
+  # baked into any parameter shape — the encoder's PerceiverResampler maps any
+  # number of depths onto latent_levels, and the level embedding is a Fourier
+  # expansion of the depth VALUE, not an index).
   depth_indices: [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30,
-                  32, 34, 36, 38, 40, 42, 44, 46, 48, 49]
+                  32, 34, 36, 38, 40, 42, 44, 46, 48]
+  # false = one mean/std PER DEPTH LEVEL (true pools them into one per variable).
+  #
+  # Per-depth is now the default because pooling compresses the deep tracers into
+  # numerical noise: under a single sigma the deepest thetao level occupies only
+  # z = -0.790 +- 0.061, i.e. the entire deep temperature field lives inside ~16
+  # representable steps of the fp16 decoder, while per-depth gives every level a
+  # full 0 +- 1 range. It also puts the model's output at ~0 at initialisation,
+  # instead of a large per-level bias it has to learn first.
+  #
+  # The objective is NOT changed by this: training.depth_weight_alpha restores the
+  # sigma_l^2 factor, and at alpha=1 the resulting loss is algebraically identical
+  # to pooled normalisation plus bare dz weighting (unit-tested to 2e-16). See
+  # src/train/loss.py:alpha_depth_weight.
   single_depth_stat: false
+  # Leave land as NaN in the TARGETS so mse_ignore_nan actually excludes it and
+  # the loss is ocean-only. Inputs are always NaN-filled regardless (the model
+  # cannot consume NaN). false = the historical whole-grid loss.
+  # NB: turning this on changes the objective — loss values are NOT comparable
+  # across the switch.
+  mask_land_in_targets: true
+  # Ice-free water is a physical zero for these (NOT missing data). usi/vsi
+  # are excluded on purpose: ice velocity without ice is undefined, and is
+  # handled by mask_ice_velocity on the loss instead.
+  ice_zero_fill_vars: ['siconc', 'sithick']
+  # Restrict the usi/vsi loss to the ice footprint.
+  #
+  # CORRECTION (2026-08-23): an earlier version of this comment claimed the
+  # ice-free structural zeros were "a large part of why usi+vsi took ~47% of the
+  # whole-grid loss". That is WRONG and was an artifact of the old mismatched
+  # sigma. Measured: ice-free water is 0 at BOTH t and t+1, so it contributes
+  # exactly 0 to the tendency numerator and shrinks the denominator by the same
+  # factor -- 100% of the whole-ocean tendency variance comes from the ~18% of
+  # points that have ice, and the normalised loss is nearly identical either way
+  # (usi 0.84 ice-masked vs 0.76 whole-ocean; vsi 1.24 vs 1.08).
+  #
+  # DECISION (2026-08-23): scoring usi/vsi over the WHOLE ocean with ice-free
+  # water as a physical zero is the better choice and is planned for the next
+  # round (see Agent Report/todo.md "Later"). It gives the model gradient
+  # everywhere, which removes both the untrained-region problem and the 0.15
+  # threshold the rollout currently needs, it costs almost nothing in the loss,
+  # and it matches GLORYS's own pre-2016 convention (ice-free usi is stored as
+  # ~0 there, measured max|u| = 0.0038). Kept as-is for now only so the running
+  # residual-vs-no-residual A/B is not disturbed mid-flight.
+  # The footprint comes from ice_ref_var's own NaN pattern at the target step,
+  # so all four ice variables end up masked identically, with no invented
+  # threshold, and the mask follows the ice edge day by day.
+  # Ice-free water gets a physical zero in the INPUT only for these; the target
+  # keeps its NaN so mask_ice_velocity drops it from the loss. Needed because
+  # GLORYS stores ~0 over ice-free ocean before 2016 but NaN from 2016 on, and the
+  # NaN branch mean-fills -- with ice-conditional stats (usi mean 0.0033) the two
+  # conventions would otherwise encode ice-free water 0.032 z-units apart, with
+  # the train years straddling the break and the val years all on one side.
+  ice_zero_fill_input_only_vars: ['usi', 'vsi']
+  mask_ice_velocity: true
+  ice_ref_var: siconc
+  ice_velocity_vars: ['usi', 'vsi']
   # Concurrent per-variable zarr reads (loader is the bottleneck at ~20 s/step).
   num_read_threads: 8
 
@@ -167,6 +253,65 @@ training:
   lr: 5e-4                     # peak LR — override with the tuned value (Phase C)
   sampling_rate: 1.0           # train subsample (use <1 only for fast LR tuning)
   clip_grad: 1.0
+  # Ocean-volume weighted loss: supplies the cos(lat) cell-area term. Required
+  # for depth_weight_alpha to take effect. See src/train/loss.py next_step_loss.
+  volume_weighting: true
+  # Predict the CHANGE from the last input frame (prediction = x_t + decoder_out)
+  # instead of the absolute next state. See OASIS._post_decoder_hook.
+  #
+  # THE TWO A/B ARMS (see Agent Report/todo.md) -- pass both flags explicitly:
+  #   Arm 1 "no residual": residual_prediction=false  var_loss_weights=null
+  #   Arm 3 "residual"   : residual_prediction=true   var_loss_weights=<as below>
+  # var_loss_weights is meaningless without residual (z-scoring the absolute state
+  # already balances the variables: measured E[z^2] 0.91-1.34 for everything except
+  # the ice velocities) and MANDATORY with it (equal weights give the ice 87% of the
+  # gradient and thetao+so 0.05%).
+  residual_prediction: false
+  # 3D depth weight w_l = [dz_l * sigma_l^2]^alpha, mean-normalised.
+  #   1.0 = ocean-volume integral of the squared PHYSICAL error (AMOC/heat content)
+  #   0.0 = every depth level weighted equally
+  # Run 1 uses 0.0: it is the configuration plan.md asked for, and it keeps the
+  # weighting fixed while residual / ocean-only / ice are the variables under test.
+  # Sanity numbers at alpha=1 (25-level d25 set): weight peaks at ~156 m, the top
+  # 110 m takes 40% of the 3D budget and everything below 1000 m only 3.8% --
+  # dz growing with depth and sigma_l^2 shrinking very nearly cancel.
+  # NB requires single_depth_stat: false (the train script hard-fails otherwise).
+  depth_weight_alpha: 0.0
+  # Per-variable loss weights = 1 / E[(dx/sigma_v)^2], measured by
+  # data_processing/measure_var_loss_weights.py on TRAIN years 1996/2003/2010/2016
+  # x 4 seasons, against era5_glorys_stats_icefix2.nc, at alpha=0.
+  # (-> Agent Report/Experiment data/high-res/var_loss_weights_alpha0.json)
+  #
+  # These are REQUIRED by the residual arm and must be disabled for the
+  # no-residual arm (override training.var_loss_weights=null).
+  #
+  # Why: under residual prediction the target is the one-day tendency, so each
+  # variable's initial loss is proportional to how UNPREDICTABLE BY PERSISTENCE it
+  # is in its own z-units. Measured with equal weights, the split is
+  #   usi 36.6% + vsi 50.6% (ice total 87.4%), vo 6.1%, uo 4.0%, mlotst 2.4%,
+  #   and thetao + so = 0.05%.
+  # i.e. the slow autocorrelated tracers that set the density field driving AMOC
+  # would receive essentially no gradient. Weighting by 1/loss starts every
+  # variable at 1.0. Without residual none of this is needed -- z-scoring the
+  # absolute state already gives E[z^2] ~ 1 for every variable (measured 0.91-1.34).
+  #
+  # This is the same fix as normalising the target by the tendency std, applied
+  # per VARIABLE. Do NOT apply it per depth LEVEL: the abyssal daily change is
+  # largely GLORYS numerical noise and per-level normalisation amplifies it ~46x.
+  #
+  # Re-measure if the stats file, depth_indices, alpha, or the ice masking change.
+  var_loss_weights:
+    zos:     1359.6615
+    mlotst:    22.6259
+    bottomT: 6524.5960
+    sithick: 1290.3782
+    siconc:   484.3881
+    usi:        1.5013
+    vsi:        1.0854
+    thetao:  3625.5824
+    so:      1811.3436
+    uo:        13.8124
+    vo:         8.9992
   batch_size: 4               # global; // world_size inside the loader
   num_workers: 0
   use_bf16: true
