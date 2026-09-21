@@ -34,7 +34,7 @@ import deepspeed
 from omegaconf import OmegaConf, DictConfig, open_dict
 import hydra
 
-from src.models.oasis_wrappers import build_oasis_model
+from src.models.oasis_wrappers import build_oasis_model, describe_oasis_arch
 from src.models.oasis import Batch as _OASISBatch
 from src.data.loaders import build_era5_glorys_dataloaders
 from src.train.loss import alpha_depth_weight
@@ -133,12 +133,37 @@ def main(cfg: DictConfig) -> None:
     # ------------------------------------------------------------------
     use_small = bool(train_cfg.get("use_small_model", False))
     residual  = bool(getattr(train_cfg, "residual_prediction", False))
-    model     = build_oasis_model(xcfg, model_cfg, use_small_model=use_small,
-                                  residual_prediction=residual)
+
+    # `sampling_rate < 1` wraps the dataset in one or more torch Subsets, which do not
+    # forward attribute access — unwrap to the Era5GlorysZarrDataset that owns the
+    # depth levels and the per-depth stats. Needed here (not only for the loss) because
+    # the per-level architecture levers index their parameters by depth VALUE.
+    _dsobj = train_loader.dataset
+    while hasattr(_dsobj, "dataset") and not hasattr(_dsobj, "stats_3d"):
+        _dsobj = _dsobj.dataset
+
+    # Architecture levers (all default off — the model is then identical to run 1's).
+    arch = cfg.get("oasis_arch", {}) or {}
+    arch_flags = dict(
+        per_level_gain=bool(arch.get("per_level_gain", False)),
+        level_condition=bool(arch.get("level_condition", False)),
+        separate_perceiver=list(arch.get("separate_perceiver", []) or []),
+        modulation_head=bool(arch.get("modulation_head", False)),
+        positive_surf_vars=list(arch.get("positive_surf_vars", []) or []),
+        positive_atmos_vars=list(arch.get("positive_atmos_vars", []) or []),
+        clamp_at_first_step=bool(arch.get("clamp_at_first_step", False)),
+    )
+    model = build_oasis_model(xcfg, model_cfg, use_small_model=use_small,
+                              residual_prediction=residual,
+                              levels=tuple(_dsobj.levels),
+                              **arch_flags)
     if is_rank_zero():
         print(f"[model] residual_prediction={residual}"
               + ("  (prediction = x_t + decoder_output; at init this IS persistence)"
                  if residual else "  (predicting the absolute state)"))
+        print(describe_oasis_arch(model, **arch_flags))
+        print(f"[model] latent_levels={model_cfg.latent_levels} for "
+              f"{len(_dsobj.levels)} depth levels")
 
     total_params = sum(p.numel() for p in model.parameters())
     print(f"OASIS model built — total parameters: {total_params / 1e9:.3f} B")
@@ -230,12 +255,8 @@ def main(cfg: DictConfig) -> None:
     # never drift out of sync with how the targets were normalised.
     # ------------------------------------------------------------------
     alpha = float(getattr(train_cfg, "depth_weight_alpha", 1.0))
-    # `sampling_rate < 1` wraps the dataset in one or more torch Subsets, which do
-    # not forward attribute access — unwrap to the Era5GlorysZarrDataset that owns
-    # the per-depth stats.
-    _dsobj = train_loader.dataset
-    while hasattr(_dsobj, "dataset") and not hasattr(_dsobj, "stats_3d"):
-        _dsobj = _dsobj.dataset
+    # `_dsobj` (the Era5GlorysZarrDataset that owns the per-depth stats) is unwrapped
+    # above, before the model build.
     depth_weights = {
         v: alpha_depth_weight(_dsobj.levels, _dsobj.stats_3d[v]["std"],
                               alpha, torch.device("cpu"), torch.float32)
@@ -285,6 +306,8 @@ def main(cfg: DictConfig) -> None:
         ds_train_cfg=train_cfg.deepspeed,
         run_name=cfg.wandb.run_name,
         resume_checkpoint_path=getattr(train_cfg, "resume_checkpoint_path", None),
+        warm_start_checkpoint_path=getattr(train_cfg, "warm_start_checkpoint_path", None),
+        warm_start_tag=getattr(train_cfg, "warm_start_tag", None),
         validate_only=bool(getattr(train_cfg, "validate_only", False)),
         exclude_vars=xcfg.get("exclude_vars_from_loss", None),
         loss_kwargs=loss_kwargs,

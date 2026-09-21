@@ -73,6 +73,7 @@ class OASIS(torch.nn.Module):
         atmos_static_vars: bool = False,
         separate_perceiver: tuple[str, ...] = (),
         modulation_head: bool = False,
+        gain_levels: Optional[tuple[int | float, ...]] = None,
         positive_surf_vars: tuple[str, ...] = (),
         positive_atmos_vars: tuple[str, ...] = (),
         clamp_at_first_step: bool = False,
@@ -131,6 +132,11 @@ class OASIS(torch.nn.Module):
                 for specific atmospheric variables.
             modulation_head (bool, optional): Enable an additional modulation head. Defaults to
                 `False`.
+            gain_levels (tuple[int | float, ...], optional): Give every (atmospheric variable,
+                level) pair its own learnable output gain, for this set of levels. The
+                atmospheric decoder heads are shared across levels, so without this a level
+                can have its own output bias but not its own output scale. Initialised to 1,
+                so the model is exactly equivalent to one without it. Defaults to `None`.
             positive_surf_vars (tuple[str, ...], optional): Mark these surface-level variables as
                 positive and clamp them.
             positive_atmos_vars (tuple[str, ...], optional): Mark these atmospheric variables as
@@ -216,6 +222,7 @@ class OASIS(torch.nn.Module):
             level_condition=level_condition,
             separate_perceiver=separate_perceiver,
             modulation_head=modulation_head,
+            gain_levels=gain_levels,
         )
 
         self.bf16_mode = bf16_mode

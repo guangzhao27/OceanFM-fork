@@ -54,7 +54,13 @@
 
 set -uo pipefail
 
-REPO=/pscratch/sd/g/gzhao27/OFM
+# Code location. Overridable so a run can be pinned to a specific checkout
+# (e.g. a branch under test) without editing this file:
+#   sbatch --export=ALL,OFM_REPO=/path/to/checkout scripts/NERSC/run_oasis_era5_glorys_train.sh ...
+# The relay resubmits with --export=ALL, so every hop stays on the same code.
+# NB checkpoints and logs are resolved relative to REPO, so point OFM_REPO at a
+# DURABLE checkout -- not at a scratch copy that may be deleted mid-run.
+REPO="${OFM_REPO:-/pscratch/sd/g/gzhao27/OFM}"
 SCRIPT_PATH="${REPO}/scripts/NERSC/run_oasis_era5_glorys_train.sh"
 cd "$REPO"
 
@@ -147,7 +153,7 @@ resubmit_if_needed() {
     fi
     local next=$((RESUBMIT_COUNT + 1))
     echo "[relay] resubmitting hop ${next} (resume from newest checkpoint)…"
-    sbatch --export=ALL,RESUBMIT_COUNT=${next},VAL_EVERY=${VAL_EVERY},LOG_EVERY=${LOG_EVERY},SAMPLING_RATE=${SAMPLING_RATE},VAL_SAMPLING_RATE=${VAL_SAMPLING_RATE},COSINE_HORIZON_EPOCHS=${COSINE_HORIZON_EPOCHS},MAX_RESUBMITS=${MAX_RESUBMITS} \
+    sbatch --export=ALL,OFM_REPO=${REPO},RESUBMIT_COUNT=${next},VAL_EVERY=${VAL_EVERY},LOG_EVERY=${LOG_EVERY},SAMPLING_RATE=${SAMPLING_RATE},VAL_SAMPLING_RATE=${VAL_SAMPLING_RATE},COSINE_HORIZON_EPOCHS=${COSINE_HORIZON_EPOCHS},MAX_RESUBMITS=${MAX_RESUBMITS} \
         "$SCRIPT_PATH" "$model_stage" "$lr" "$epochs" "$project_name" null "$run_name" "$patch_size" "${EXTRA_OVERRIDES[@]}"
     RESUBMITTED=1
 }

@@ -10,6 +10,7 @@ from torch import nn
 from .batch import Batch, Metadata
 from .fourier import levels_expansion
 from .levelcond import LevelConditioned
+from .normalisation import level_to_str
 from .perceiver import PerceiverResampler
 from .util import (
     check_lat_lon_dtype,
@@ -42,6 +43,7 @@ class Perceiver3DDecoder(nn.Module):
         level_condition: Optional[tuple[int | float, ...]] = None,
         separate_perceiver: tuple[str, ...] = (),
         modulation_head: bool = False,
+        gain_levels: Optional[tuple[int | float, ...]] = None,
     ) -> None:
         """Initialise.
 
@@ -71,6 +73,9 @@ class Perceiver3DDecoder(nn.Module):
                 separate Perceiver.
             modulation_head (bool, optional): Enable an additional head, the so-called modulation
                 head, that can be used to predict the difference. Defaults to `False`.
+            gain_levels (tuple[int | float, ...], optional): Enable a per-(variable, level)
+                output gain, for the given set of levels. See the comment at the gain's
+                construction. Defaults to `None`, i.e. no gain.
         """
         super().__init__()
 
@@ -132,9 +137,55 @@ class Perceiver3DDecoder(nn.Module):
                 }
             )
 
+        # Per-(variable, level) output gain.
+        #
+        # The atmospheric heads are SHARED across depth levels: one
+        # `Linear(embed_dim, patch**2)` per variable serves every level. The additive
+        # level embedding lets a level have its own output BIAS, but nothing gives it
+        # its own output SCALE. Under residual prediction the head emits a z-space
+        # tendency, and the daily tendency divided by the per-depth sigma spans a
+        # factor of ~46 between the surface and the abyss in this dataset, so a single
+        # weight matrix has to cover that whole range at once.
+        #
+        # The gain is `len(levels)` scalars per variable -- against ~20.5M parameters
+        # per variable for a genuinely per-level head (`level_condition`).
+        #
+        # It is initialised to 1, which makes this model EXACTLY equivalent to one
+        # built without the gain. A checkpoint trained without it therefore warm-starts
+        # into this model (`strict=False`) and continues from an identical function,
+        # which is what makes the change testable against an existing run.
+        self.gain_levels = tuple(gain_levels) if gain_levels else ()
+        if self.gain_levels:
+            self._gain_index = {level_to_str(l): i for i, l in enumerate(self.gain_levels)}
+            self.atmos_gain = nn.ParameterDict(
+                {name: nn.Parameter(torch.ones(len(self.gain_levels))) for name in atmos_vars}
+            )
+        else:
+            self._gain_index = {}
+            self.atmos_gain = None
+
         self.atmos_levels_embed = nn.Linear(embed_dim, embed_dim)
 
         self.apply(init_weights)
+
+    def level_gain(
+        self, name: str, atmos_levels: tuple[int | float, ...], dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Per-level output gain for variable `name`, aligned to `atmos_levels`.
+
+        Indexed by the level VALUE rather than by position, so a batch carrying a
+        subset of the training levels still picks up the right gains.
+        """
+        g = self.atmos_gain[name]
+        try:
+            idx = [self._gain_index[level_to_str(level)] for level in atmos_levels]
+        except KeyError as e:
+            raise ValueError(
+                f"The per-level gain was built for levels {self.gain_levels}, but the "
+                f"batch contains level {e.args[0]}. The gain is indexed by depth value, "
+                f"so the evaluated level set must be a subset of the trained one."
+            ) from None
+        return g[torch.as_tensor(idx, device=g.device)].to(dtype).view(1, 1, -1, 1)
 
     def deaggregate_levels(
         self,
@@ -256,18 +307,20 @@ class Perceiver3DDecoder(nn.Module):
                 for name in atmos_vars
             ]
             if not self.level_condition:
-                x_atmos = torch.stack(
-                    [self.atmos_heads[name](xi) for name, xi in zip(atmos_vars, head_inputs)],
-                    dim=-1,
-                )
+                head_outs = [
+                    self.atmos_heads[name](xi) for name, xi in zip(atmos_vars, head_inputs)
+                ]
             else:
-                x_atmos = torch.stack(
-                    [
-                        self.atmos_heads[name](xi, levels=atmos_levels)
-                        for name, xi in zip(atmos_vars, head_inputs)
-                    ],
-                    dim=-1,
-                )
+                head_outs = [
+                    self.atmos_heads[name](xi, levels=atmos_levels)
+                    for name, xi in zip(atmos_vars, head_inputs)
+                ]
+            if self.atmos_gain is not None:
+                head_outs = [
+                    out * self.level_gain(name, atmos_levels, out.dtype)
+                    for name, out in zip(atmos_vars, head_outs)
+                ]
+            x_atmos = torch.stack(head_outs, dim=-1)
             x_atmos = x_atmos.reshape(*x_atmos.shape[:3], -1)  # (B, L, C_A, V_A*p*p)
             atmos_preds = unpatchify(x_atmos, len(atmos_vars), H, W, self.patch_size)
             atmos_out = {v: atmos_preds[:, i] for i, v in enumerate(atmos_vars)}

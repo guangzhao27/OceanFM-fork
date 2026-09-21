@@ -555,6 +555,8 @@ def train_with_validation(
     ds_train_cfg: Optional[Dict] = None,
     run_name: Optional[str] = 'small-model',
     resume_checkpoint_path: Optional[str] = None,
+    warm_start_checkpoint_path: Optional[str] = None,
+    warm_start_tag: Optional[str] = None,
     validate_only: bool = False,
     exclude_vars: Optional[list] = None,
     loss_kwargs: Optional[Dict] = None,
@@ -578,6 +580,17 @@ def train_with_validation(
         ds_train_cfg: DeepSpeed configuration dictionary
         run_name: Run name for checkpoint directory
         resume_checkpoint_path: Path to checkpoint to resume from (optional)
+        warm_start_checkpoint_path: Load only the MODEL WEIGHTS from this checkpoint and
+            start a new run (step 0, fresh optimizer and LR schedule). Unlike
+            `resume_checkpoint_path` the load is non-strict, so parameters the checkpoint
+            does not contain keep their initialisation. That is what lets an architecture
+            lever which is an identity at initialisation (e.g. the decoder's per-level
+            gain, which starts at 1) continue an existing run instead of costing a
+            retrain. Ignored when `resume_checkpoint_path` is set, so a relay hop always
+            continues its own run.
+        warm_start_tag: Checkpoint tag to warm-start from, e.g. `global_step24750`. Give
+            it explicitly: DeepSpeed repoints the `latest` file to `best_model` after
+            every best save, so the default is not the newest step.
     
     Returns:
         Tuple[model, best_val_loss, best_checkpoint_path, ds_engine]
@@ -608,6 +621,43 @@ def train_with_validation(
     ckpt_dir = Path(__file__).resolve().parents[2] / f'checkpoints/{run_name}'
     os.makedirs(ckpt_dir, exist_ok=True)
     
+    # ------------------------------------------------------------------
+    # Warm start: model weights only, from a DIFFERENT run. Starts a new run at
+    # step 0 with a fresh optimizer and LR curve; a relay resume (below) takes
+    # precedence, because a hop must continue the run it belongs to.
+    # ------------------------------------------------------------------
+    if warm_start_checkpoint_path is not None:
+        if resume_checkpoint_path is not None and os.path.exists(resume_checkpoint_path):
+            if _is_rank_zero():
+                print(f"[warm-start] IGNORED ({warm_start_checkpoint_path}) \u2014 this job "
+                      f"is resuming {resume_checkpoint_path}.")
+        elif not os.path.exists(warm_start_checkpoint_path):
+            raise FileNotFoundError(
+                f"warm_start_checkpoint_path does not exist: {warm_start_checkpoint_path}"
+            )
+        else:
+            if _is_rank_zero():
+                print(f"[warm-start] loading MODEL WEIGHTS ONLY from "
+                      f"{warm_start_checkpoint_path} (tag={warm_start_tag or 'latest'}); "
+                      f"optimizer, LR schedule and step counter start fresh.")
+            ds_engine.load_checkpoint(
+                warm_start_checkpoint_path,
+                tag=warm_start_tag,
+                load_module_strict=False,   # new parameters keep their initialisation
+                load_optimizer_states=False,
+                load_lr_scheduler_states=False,
+                load_module_only=True,
+            )
+            # Report the parameters the checkpoint did NOT supply. A silent mismatch
+            # here is the difference between continuing a run and quietly restarting it.
+            if _is_rank_zero():
+                _gain = getattr(getattr(model, "decoder", None), "atmos_gain", None)
+                if _gain is not None:
+                    _v = torch.cat([g.detach().float().flatten() for g in _gain.values()])
+                    print(f"[warm-start] decoder per-level gain: {_v.numel()} params, "
+                          f"min {_v.min():.4f} max {_v.max():.4f} (1.0000 everywhere "
+                          f"means this is an exact continuation of the source run)")
+
     # Load checkpoint if resume path is provided
     if resume_checkpoint_path is not None and os.path.exists(resume_checkpoint_path):
         if _is_rank_zero():

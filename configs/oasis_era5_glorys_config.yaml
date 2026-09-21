@@ -234,6 +234,56 @@ model_stages:
     stabilise_time_agg: false
     max_history_size: 2
 
+# ---------------------------------------------------------------------------
+# OASIS architecture levers
+#
+# These exist in `src/models/oasis/` but were unreachable from the config until
+# now (`build_oasis_model` simply never passed them). Every one defaults to OFF,
+# so leaving this block alone reproduces the run-1 model exactly.
+#
+# They all address the same problem: the model has per-variable parameters in
+# only TWO places — the patch embedding's input channels and the final decoder
+# head. Everything between is variable-agnostic, and the decoder head is shared
+# across depth. So a 3D variable whose vertical behaviour differs from the rest,
+# or a depth whose tendency is orders of magnitude smaller than the surface's,
+# has nowhere to express that.
+# ---------------------------------------------------------------------------
+oasis_arch:
+  # Per-(3D variable, level) learnable output gain on the decoder head.
+  # len(levels) scalars per variable (25 x 4 = 100 for the d25 set), initialised
+  # to 1 — so the model is EXACTLY equivalent to one without it and a run-1
+  # checkpoint warm-starts into it (training.warm_start_checkpoint_path).
+  # Rationale: under residual prediction the head emits a z-space tendency, and
+  # the daily tendency in z units spans ~46x between the surface and the abyss;
+  # one shared weight matrix has to cover that whole range. The additive level
+  # embedding can give a level its own BIAS but not its own SCALE.
+  per_level_gain: false
+
+  # Give every depth its own patch embedding AND output head. The expensive
+  # version of per_level_gain: +20.5M parameters per 3D variable at patch 40 /
+  # embed 256 (the whole S model is 0.131B), plus a Python loop over levels in
+  # both encoder and decoder. Try per_level_gain first.
+  level_condition: false
+
+  # 3D variables decoded through a SECOND, independent level-decoder Perceiver.
+  # The built-in lever for variables with genuinely different vertical
+  # behaviour; the natural split here is tracers (thetao, so) vs momentum
+  # (uo, vo) — stratified and smooth vs sheared and vertically decorrelated.
+  # NB `so` losing to persistence was traced to MISSING FRESHWATER FORCING
+  # (log 2026-09-05), which is a data problem this lever cannot fix.
+  separate_perceiver: []
+
+  # Second head per variable ("modulation head").
+  modulation_head: false
+
+  # Physically non-negative variables, clamped at the output. `siconc`/`sithick`
+  # are the candidates — nothing currently stops a negative ice concentration.
+  # Enabling at INFERENCE only is free and cannot change gradients; enabling in
+  # training changes the objective, so it belongs to an A/B, not to a default.
+  positive_surf_vars: []
+  positive_atmos_vars: []
+  clamp_at_first_step: false
+
 training:
   validate_only: false
   # `epochs` is the ACTUAL run length. Cosine is calibrated over the longer
@@ -322,6 +372,16 @@ training:
   # to offload optimizer states to CPU (needs DeepSpeedCPUAdam — see wrapper).
   optimizer_cpu_offload: false
   resume_checkpoint_path: null
+  # Warm start: take the MODEL WEIGHTS from another run's checkpoint and start a
+  # NEW run (step 0, fresh optimizer and cosine curve). The load is non-strict,
+  # so parameters the source checkpoint lacks keep their initialisation — which
+  # is what lets `oasis_arch.per_level_gain` (an identity at init) continue an
+  # existing run instead of costing a full retrain. Ignored when the relay sets
+  # resume_checkpoint_path, so a hop always continues its own run.
+  # Give the tag explicitly: DeepSpeed repoints `latest` to `best_model` after
+  # every best save, so the default is NOT the newest step.
+  warm_start_checkpoint_path: null
+  warm_start_tag: null
   save_checkpoint_path: "./checkpoints"
   deepspeed:
     enabled: true

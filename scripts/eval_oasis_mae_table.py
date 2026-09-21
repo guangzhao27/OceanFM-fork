@@ -93,6 +93,24 @@ def load_checkpoint(model, ckpt_dir, tag):
     missing, unexpected = model.load_state_dict({_fix(k): v for k, v in sd.items()},
                                                 strict=False)
     print(f"[ckpt] {ckpt_dir}/{tag}: {len(missing)} missing, {len(unexpected)} unexpected")
+
+    # A non-strict load silently DROPS anything the model has no slot for. For the
+    # decoder's per-level gain that turns every gain into an implicit 1 and scores a
+    # different model than the one that was trained -- the same silent scheme
+    # mismatch as the `--residual` bug. Refuse it instead.
+    dropped = [k for k in unexpected if "atmos_gain" in k]
+    if dropped:
+        raise SystemExit(
+            f"This checkpoint was trained WITH the decoder's per-level gain "
+            f"({len(dropped)} tensors) but the model was built without it, so the "
+            f"gains would be dropped and every level scored at gain 1. "
+            f"Pass --per-level-gain."
+        )
+    unfilled = [k for k in missing if "atmos_gain" in k]
+    if unfilled:
+        print(f"[ckpt] NOTE: --per-level-gain is on but the checkpoint has no gain "
+              f"({len(unfilled)} tensors); they stay at their initialisation of 1, "
+              f"which is equivalent to not using the gain at all.")
     return model
 
 
@@ -238,6 +256,8 @@ def main():
     ap.add_argument("--residual", action="store_true",
                     help="The checkpoint was trained with residual prediction "
                          "(prediction = x_t + decoder_output).")
+    ap.add_argument("--per-level-gain", action="store_true",
+                    help="The checkpoint was trained with oasis_arch.per_level_gain=true, i.e. the decoder carries a per-(3D variable, level) output gain. Like --residual this is NOT inherited from the config: without it the gains are dropped on load and every level is scored at gain 1.")
     ap.add_argument("--depth-indices", type=int, nargs="+", default=None,
                     help="Override the level set; defaults to the legacy d26 list.")
     args = ap.parse_args()
@@ -283,6 +303,7 @@ def main():
 
     print(f"[eval] single_depth_stat={xcfg.single_depth_stat}  "
           f"residual_prediction={args.residual}  "
+          f"per_level_gain={args.per_level_gain}  "
           f"depth_indices={len(xcfg.depth_indices)} levels  "
           f"stats={Path(str(xcfg.external_stats_path)).name}")
 
@@ -291,7 +312,9 @@ def main():
         print("[eval] PERSISTENCE baseline — no checkpoint loaded.")
     else:
         model = build_oasis_model(xcfg, model_cfg, use_small_model=False,
-                                  residual_prediction=bool(args.residual))
+                                  residual_prediction=bool(args.residual),
+                                  levels=tuple(ds.levels),
+                                  per_level_gain=bool(args.per_level_gain))
         load_checkpoint(model, args.checkpoint, args.tag)
         model = model.to(device).to(torch.bfloat16).eval()
 
