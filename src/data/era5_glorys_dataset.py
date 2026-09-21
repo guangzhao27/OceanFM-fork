@@ -447,13 +447,23 @@ class Era5GlorysZarrDataset(Dataset):
         # loss budget is spent learning to emit 0 over land.
         fill_tgt_nan = not self.mask_land_in_targets
 
-        # Sea-ice velocity needs the ICE mask, not the ocean mask. GLORYS leaves
-        # siconc/sithick as NaN wherever there is no ice, but fills usi/vsi with
-        # 0 — so without this, ~80% of the "valid" usi/vsi points are ice-free
-        # ocean where the model is merely being asked to reproduce a structural
-        # zero. Take the ice footprint from the reference variable's own NaN
-        # pattern at the TARGET step (it moves with the ice edge), so all four
-        # ice variables end up masked identically and no threshold is invented.
+        # Sea-ice VELOCITY needs the ICE mask, not the ocean mask: the velocity of
+        # ice where there is no ice is undefined, the same category as land. Take
+        # the footprint from the reference variable's own NaN pattern at the TARGET
+        # step, so it moves with the ice edge and no threshold is invented.
+        #
+        # Applied to `ice_velocity_vars` ONLY, i.e. usi/vsi. siconc/sithick are
+        # zero-filled just below — ice-free water is a physical zero for them, not
+        # missing data — so they stay finite and are scored over the whole ocean.
+        # (Corrected 2026-09-21: this comment used to say all four ice variables
+        # end up masked identically. They do not.)
+        #
+        # NB the justification is the undefined-ness, NOT the size of the loss term.
+        # Measured 2026-08-23: ice-free water is 0 at BOTH t and t+1, so it adds
+        # nothing to the tendency numerator and shrinks the denominator by the same
+        # factor — the normalised loss is nearly identical either way (usi 0.84
+        # ice-masked vs 0.76 whole-ocean; vsi 1.24 vs 1.08), and 100% of the
+        # whole-ocean tendency variance comes from the ~18% of points with ice.
         want_ice_mask = self.mask_ice_velocity and self.mask_land_in_targets
         ice_nan = {}
 
